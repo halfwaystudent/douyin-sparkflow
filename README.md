@@ -25,18 +25,18 @@
 
 ## 📸 主界面预览
 
+以下为控制台首页示意图。账号、好友、群聊和发送进度均为虚构示例，实际布局以部署版本为准。
+
 ### 🌙 暗色模式
 
 <div align="center">
-  <img src="DouYinSparkFlow/docs/images/screenshot-dark.png" alt="主界面预览 - 暗色模式" width="800"/>
-  <p><i>Web 管理控制台 - 今日概览（暗色主题，演示数据）</i></p>
+  <img src="DouYinSparkFlow/docs/images/screenshot-dark.png" alt="暗色首页示意图，两个示例账号共 12 个目标，已确认 9 个" width="960"/>
 </div>
 
 ### ☀️ 亮色模式
 
 <div align="center">
-  <img src="DouYinSparkFlow/docs/images/screenshot-light.png" alt="主界面预览 - 亮色模式" width="800"/>
-  <p><i>Web 管理控制台 - 今日概览（亮色主题，演示数据）</i></p>
+  <img src="DouYinSparkFlow/docs/images/screenshot-light.png" alt="亮色首页示意图，展示今日进度、账号和 3 个待发送目标" width="960"/>
 </div>
 
 ---
