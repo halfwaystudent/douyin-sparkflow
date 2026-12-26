@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>手动登录抖音 · SparkFlow</title>
+  <script>
+    (function () {
+      var dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+    })();
+  </script>
+  <link rel="stylesheet" href="{{ asset_url('app.css') }}">
+  <link rel="stylesheet" href="{{ asset_url('console.css') }}">
+  <link rel="stylesheet" href="{{ asset_url('lite.css') }}">
+  <link rel="stylesheet" href="{{ asset_url('v3-ui.css') }}">
+  <link rel="stylesheet" href="{{ asset_url('v4-ui.css') }}">
+  <script defer src="{{ asset_url('manual-login.js') }}"></script>
+  <script defer src="{{ asset_url('login-interaction.js') }}"></script>
+</head>
+<body class="login-browser manual-page">
+  <div id="login-desktop-controls" data-workspace-active="1" data-workspace-ticket="{{ ticket }}"
+       data-csrf-token="{{ csrf_token }}" data-console-port="{{ console_port }}" data-return-path="{{ return_path }}"></div>
+  <main>
+    <div class="v4-manual-top">
+      <div>
+        <h1>手动登录抖音</h1>
+        <p style="margin:4px 0 0;font-size:13px;color:var(--v3-label-2)" data-manual-status role="status">登录成功后自动返回，请在控制台核对并保存。</p>
+      </div>
+      <button type="button" class="button button-quiet" data-manual-back>返回控制台</button>
+    </div>
+    <section class="v4-manual-card">
+      <details class="login-interaction v4-interaction" data-login-interaction open>
+        <summary>登录画面</summary>
+        <div class="interaction-body v4-interaction-body">
+          <div class="v4-interaction-tools">
+            <p data-interaction-status class="v4-interaction-status" role="status" style="margin:0;flex:1">正在加载抖音登录页…</p>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="button button-quiet button-sm" data-browser-zoom aria-pressed="false" disabled>放大画面</button>
+              <button type="button" class="button button-quiet button-sm" data-browser-pan aria-pressed="false" hidden>移动画面</button>
+              <button type="button" class="button button-quiet button-sm" data-interaction-refresh>更新画面</button>
+            </div>
+          </div>
+          <div class="interaction-viewport">
+            <img data-interaction-image alt="当前会话的抖音登录页面" width="1600" height="1000" hidden draggable="false">
+          </div>
+          <input type="password" data-interaction-keyboard placeholder="先点击画面中的输入框，再直接用键盘打字" aria-label="抖音登录页键盘" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="1024" disabled>
+        </div>
+      </details>
+    </section>
+    <footer>输入会经服务器转发到抖音，请仅在信任此服务器时使用。本页仅开放画面与输入接口（8789）。</footer>
+  </main>
+</body>
+</html>

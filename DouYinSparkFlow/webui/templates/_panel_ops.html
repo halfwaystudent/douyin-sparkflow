@@ -1,0 +1,54 @@
+<section class="card settings-section" id="ops">
+      <div class="card-head">
+        <div>
+          <h2><i data-lucide="wrench"></i>运维操作</h2>
+          <p>手动触发发送、维护备用代理。任务运行中时发送类按钮会自动禁用。</p>
+        </div>
+        <a class="section-link" href="/ops/logs">运行日志<i data-lucide="arrow-right"></i></a>
+      </div>
+      <div class="ops-grid">
+        <form
+          method="post"
+          action="/ops/run-failed"
+          data-confirm-title="补发异常目标"
+          data-confirm="{{ '将尝试一次明确失败或被平台拒收的目标；结果待核对的请单独处理。' if ops.send_console.unified else '将检查可重试的异常目标；结果不明的目标不会自动重发。确认继续吗？' }}"
+          data-confirm-accept="开始补发"
+          data-confirm-tone="primary"
+        >
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          {% set failed_count = summary.manual_failed_targets if ops.send_console.unified else summary.today_attention_targets %}
+          <button class="button button-quiet" type="submit" data-action-count-source="{{ 'manualFailed' if ops.send_console.unified else 'attention' }}" {% if ops.task_lock.running or failed_count == 0 %}disabled{% endif %}>
+            <i data-lucide="rotate-ccw"></i><span>补发异常</span>
+          </button>
+        </form>
+        <form
+          method="post"
+          action="/ops/run-unsent"
+          data-confirm-title="提前发送待发送目标"
+          data-confirm="将立即处理今天尚未发送的目标，跳过已确认和待核验的对象。确认继续吗？"
+          data-confirm-accept="确认提前发送"
+        >
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          {% set unsent_count = summary.manual_unsent_targets if ops.send_console.unified else 0 %}
+          <button class="button button-quiet" type="submit" data-disable-while-running data-action-count-source="manualUnsent" {% if ops.task_lock.running or not unsent_count %}disabled{% endif %}>
+            <i data-lucide="send"></i><span>仅发送待发送目标</span>
+          </button>
+        </form>
+        {% if host_operations_enabled %}
+        <form method="post" action="/ops/proxy/refresh">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button class="button button-quiet" type="submit"><i data-lucide="cloud-download"></i><span>刷新代理订阅</span></button>
+        </form>
+        <form
+          method="post"
+          action="/ops/proxy/restart"
+          data-confirm-title="重启代理容器"
+          data-confirm="重启期间登录浏览器和备用网络可能短暂断网。确认继续吗？"
+          data-confirm-accept="确认重启"
+        >
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button class="button button-danger" type="submit"><i data-lucide="power"></i><span>重启代理</span></button>
+        </form>
+        {% endif %}
+      </div>
+    </section>

@@ -28,8 +28,6 @@ from core import streak_state
 from core.browser_engine import fingerprint_browser_enabled, resolve_browser_engine
 from core.cookies import (
     CookieParseError,
-    cookie_summary,
-    parse_cookie_input,
     require_auth_cookies,
 )
 from core.groups import fetch_account_groups
@@ -46,6 +44,7 @@ from core.friends import (
 )
 from core import friend_identity
 from core import patrol as account_patrol
+from core import session_check
 from core.send_state import history_entry_is_strong_confirmed_today, parse_sent_at
 from core.protocol_dispatch import run_protocol_tasks
 from core.tasks import (
@@ -104,6 +103,7 @@ from utils.secure_storage import require_encrypted_files
 from webui import registration
 from webui.registration_routes import register_routes as register_registration_routes
 from webui.login_interaction import register_routes as register_login_interaction_routes
+from webui.manual_login import ManualPortBoundary
 from webui.personal_streak import register_routes as register_personal_streak_routes
 from webui.personal_streak import schedule_for as personal_schedule_for
 from webui.static_assets import AssetVersions, public_assets
@@ -164,12 +164,17 @@ DEBUG_ARTIFACTS_DIR = BASE_DIR.parent / "logs" / "debug_artifacts"
 # adds at most ~3s on top, well inside the 20s proxy timeout.
 LOGIN_QR_WAIT_SECONDS = 10
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+from webui.text_clean import clean_display_name as _clean_display_name
+templates.env.filters["display_name"] = _clean_display_name
 templates.env.globals["asset_url"] = asset_versions.url
 templates.env.globals["cache_age_label"] = cache_age_label
 templates.env.globals["duplicate_display_names"] = duplicate_display_names
 templates.env.globals["schedule_window_state"] = lambda: schedule_window_state(allow_host_commands=False)
 templates.env.globals["identity_view"] = identity_view
 templates.env.globals["patrol_view"] = account_patrol.patrol_view
+templates.env.globals["session_view"] = session_check.session_view
+templates.env.globals["reviewed_dialog"] = session_check.reviewed_dialog
+templates.env.globals["binding_summary"] = friend_identity.binding_summary
 templates.env.globals["account_edit_revision"] = account_edit_revision
 
 
@@ -229,6 +234,7 @@ from webui.app_helpers import (
     is_account_enabled,
     manual_retry_config,
     manual_retry_evidence,
+    manual_retry_requires_ack,
     mark_target_unconfirmed,
 )  # noqa: F401
 
@@ -274,7 +280,7 @@ def login_desktop_public_url(request: Request) -> str:
     return (
         "/login-desktop/proxy/vnc.html"
         "?autoconnect=1&resize=scale&view_only=0"
-        "&path=login-desktop/proxy/websockify"
+        "&path=/login-desktop/proxy/websockify"
     )
 
 
@@ -404,7 +410,8 @@ async def _run_websocket_relays(*coroutines):
 _FRIEND_REFRESH_TIMEOUT_SECONDS = 300
 # Background login verification (D12): poll for a free browser, give up
 # waiting after two hours, bound one check, and wait a little after a restart.
-LOGIN_VERIFICATION_IDLE_POLL_SECONDS = 15
+LOGIN_VERIFICATION_IDLE_POLL_SECONDS = 3
+LOGIN_VERIFICATION_RETRY_DELAYS = (10, 30)
 LOGIN_VERIFICATION_MAX_WAIT_SECONDS = 2 * 3600
 LOGIN_VERIFICATION_TIMEOUT_SECONDS = 300
 LOGIN_VERIFICATION_RESTART_DELAY_SECONDS = 30
@@ -467,6 +474,22 @@ LOGIN_RELATED_FAILURE_CATEGORIES = account_identity.LOGIN_RELATED_FAILURE_CATEGO
 
 def _clear_login_health(account):
     account_identity.clear_login_health(account)
+
+
+def request_login_recheck(row):
+    """Claim an unconfirmed login inside the account lock, without clearing any blocks."""
+    generation = account_identity.account_login_generation(row)
+    previous = row.get("login_verification") or {}
+    if (not generation or previous.get("state") != "unverified"
+            or previous.get("generation", generation) != generation
+            or not session_check.session_view(row)["retry"]):
+        return None
+    token = uuid.uuid4().hex
+    row["login_verification"] = {
+        "state": "verifying", "token": token, "generation": generation,
+        "startedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    return token
 
 
 def write_login_verification(
@@ -545,11 +568,13 @@ def write_login_verification(
             # shown on the account, but sending is not paused for it.
             target["login_verification"] = {
                 "state": "unverified",
+                "generation": generation or account_identity.account_login_generation(target),
                 "token": token,
                 "finishedAt": finished_at,
                 "category": category,
                 "reason": reason,
             }
+        session_check.record_check(target, "login", "" if outcome == "verified" else category or outcome, finished_at)
         return dict(target), True
 
     return update_user_data(mutate, force_reload=True)
@@ -1258,6 +1283,19 @@ def public_app_settings():
     return {key: settings.get(key) for key in allowed_keys}
 
 
+def settings_back_target(form, fallback):
+    nxt = str(form.get("next") or "").strip()
+    if (
+        nxt.startswith("/me/")
+        and not nxt.startswith("//")
+        and "\\" not in nxt
+        and "\r" not in nxt
+        and "\n" not in nxt
+    ):
+        return nxt
+    return fallback
+
+
 def apply_runtime_config_form(config, form):
     if "messageTemplate" in form:
         config["messageTemplate"] = str(
@@ -1393,7 +1431,18 @@ def create_app():
     rp_id = os.getenv("SPARKFLOW_PASSKEY_RP_ID", "").strip()
     origin = os.getenv("SPARKFLOW_PASSKEY_ORIGIN", "").strip()
     passkeys = PasskeyStore(rp_id, origin) if rp_id or origin else None
-    register_passkey_routes(app, passkeys, login_throttle)
+    def start_setup(request):
+        request.session["setup_in_progress"] = True
+        request.session["setup_run_token"] = secrets.token_urlsafe(24)
+        request.session.pop("setup_account_ref", None)
+
+    def login_landing(request, identity):
+        if identity["role"] == "user" and not identity.get("account_refs"):
+            start_setup(request)
+            return "/setup"
+        return "/"
+
+    register_passkey_routes(app, passkeys, login_throttle, landing=login_landing)
     app.add_middleware(
         SessionMiddleware,
         secret_key=settings["session_secret"],
@@ -1404,6 +1453,12 @@ def create_app():
     if allowed_hosts:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts, www_redirect=False)
     app.add_middleware(SecurityMiddleware, shared=shared, public_scheme="https" if secure_cookie else None)
+    manual_port = int(os.getenv("SPARKFLOW_MANUAL_PORT") or 0)
+    console_port = int(os.getenv("SPARKFLOW_CONSOLE_PORT") or 8787)
+    if manual_port:
+        if not 0 < manual_port < 65536 or manual_port == console_port:
+            raise ValueError("Invalid manual login port")
+        app.add_middleware(ManualPortBoundary, port=manual_port)
     app.mount("/static", public_assets(STATIC_DIR, asset_versions), name="static")
     DEBUG_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -1447,6 +1502,7 @@ def create_app():
                 "host_operations_enabled": False,
                 "passkeys_enabled": passkeys is not None,
                 "setup_in_progress": request.session.get("setup_in_progress", False),
+                "setup_account_ref": request.session.get("setup_account_ref", ""),
                 "registration_available": registration.policy()["mode"] != "closed",
                 "app_settings": public_app_settings() if template_name == "settings.html" and administrator else {},
                 "login_desktop_public_url": login_desktop_public_url(request) if workspace_page and administrator else "",
@@ -1630,19 +1686,46 @@ def create_app():
             return None
         return list(current.get("account_refs", []))
 
-    async def require_personal_messages(request):
-        current = principal(request)
-        if current.get("role") == "admin":
-            return None
-        from core.personal_streak import preferences, has_global_message_templates
-        profile = await asyncio.to_thread(preferences, current)
-        if not profile.get("messages") and not profile.get("revision"):
-            flash(request, "先保存自己的发送设置，再启动发送；内容可留空使用全局默认消息。", "warning")
-            return redirect("/preferences/streak")
-        if not profile.get("messages") and not has_global_message_templates(get_config()):
-            flash(request, "全局默认消息为空，请先在“设置 → 消息”配置模板，或填写个人发送内容。", "warning")
-            return redirect("/preferences/streak")
-        return None
+    def streak_preferences_url(account_ref=""):
+        return "/preferences/streak" + ("?" + urlencode({"account_ref": account_ref}) if account_ref else "")
+
+    def manual_send_scope(request, account_ref):
+        from core.personal_streak import account_options, has_global_message_templates, preferences
+        from webui.users import _web_users_lock
+
+        def message_problem(profile):
+            if any(isinstance(line, str) and line.strip() for line in (profile.get("messages") or [])):
+                return ""
+            if not profile.get("revision"):
+                return "先保存自己的发送设置，再启动发送；内容可留空使用全局默认消息。"
+            if not has_global_message_templates(get_config()):
+                return "全局默认消息为空，请先在“设置 → 消息”配置模板，或填写个人发送内容。"
+            return ""
+
+        with _web_users_lock():
+            current = principal(request)
+            if not current:
+                return None, redirect("/login")
+            if account_ref:
+                own_refs = {option["account_ref"] for option in account_options(current)}
+                if account_ref not in own_refs:
+                    return None, PlainTextResponse("Forbidden", status_code=403)
+                refs = [account_ref]
+                problem = message_problem(preferences(current, account_ref))
+            elif current.get("role") == "admin":
+                return None, None  # Legacy administrator-wide operation.
+            else:
+                refs = list(current.get("account_refs", []))
+                problem = message_problem(preferences(current))
+                if problem and any(not message_problem(preferences(current, option["account_ref"]))
+                                   for option in account_options(current)):
+                    # The worker applies each account's own effective plan. An
+                    # account with a valid override need not save a legacy plan.
+                    problem = ""
+        if problem:
+            flash(request, problem, "warning")
+            return None, redirect(streak_preferences_url(account_ref))
+        return refs, None
 
     def scoped_ops_snapshot(request):
         refs = principal_account_refs(request)
@@ -1776,7 +1859,7 @@ def create_app():
             auth_version=identity.get("auth_version", 0),
         )
         flash(request, "登录成功。", "success")
-        return redirect("/")
+        return redirect(login_landing(request, identity))
 
     @app.post("/logout")
     async def logout_action(request: Request):
@@ -1831,19 +1914,19 @@ def create_app():
         current = principal(request)
         if current.get("role") == "admin":
             flash(request, "请在系统设置中修改管理员密码。", "info")
-            return redirect("/settings#system")
+            return redirect(settings_back_target(form, "/settings#system"))
         if not await confirm_password(request, current["username"], str(form.get("current_password", ""))):
             flash(request, "当前密码不正确或尝试次数过多，请稍后重试。", "error")
-            return redirect("/settings#password")
+            return redirect(settings_back_target(form, "/settings#password"))
         password = str(form.get("new_password", ""))
         confirm = str(form.get("confirm_password", ""))
         if not password or password != confirm:
             flash(request, "两次密码输入不一致。", "error")
-            return redirect("/settings#password")
+            return redirect(settings_back_target(form, "/settings#password"))
         problem = password_problem(password, current["username"])
         if problem:
             flash(request, problem, "error")
-            return redirect("/settings#password")
+            return redirect(settings_back_target(form, "/settings#password"))
         try:
             def change_password():
                 from webui.users import _web_users_lock
@@ -1859,7 +1942,7 @@ def create_app():
             return redirect("/login")
         except UserStoreError as exc:
             flash(request, str(exc), "error")
-            return redirect("/settings#password")
+            return redirect(settings_back_target(form, "/settings#password"))
 
     @app.post("/admin/users/create")
     async def create_admin_user(request: Request):
@@ -1873,7 +1956,7 @@ def create_app():
         problem = password_problem(str(form.get("password", "")), str(form.get("username", "")))
         if problem:
             flash(request, problem, "error")
-            return redirect("/settings#users")
+            return redirect(settings_back_target(form, "/settings#users"))
         try:
             await run_credential_work(admin_credential_change, request, create_web_user,
                 str(form.get("username", "")),
@@ -1884,7 +1967,7 @@ def create_app():
             flash(request, "普通用户已创建。", "success")
         except UserStoreError as exc:
             flash(request, str(exc), "error")
-        return redirect("/settings#users")
+        return redirect(settings_back_target(form, "/settings#users"))
 
     @app.post("/admin/users/{username}/update")
     async def update_admin_user(request: Request, username: str):
@@ -1900,7 +1983,7 @@ def create_app():
             problem = password_problem(new_password, str(form.get("new_username", "")).strip() or username)
             if problem:
                 flash(request, problem, "error")
-                return redirect("/settings#users")
+                return redirect(settings_back_target(form, "/settings#users"))
         try:
             await run_credential_work(admin_credential_change, request, update_web_user,
                 username,
@@ -1912,7 +1995,7 @@ def create_app():
             flash(request, "普通用户已更新。", "success")
         except UserStoreError as exc:
             flash(request, str(exc), "error")
-        return redirect("/settings#users")
+        return redirect(settings_back_target(form, "/settings#users"))
 
     @app.post("/admin/users/{username}/revoke-sessions")
     async def revoke_user_sessions(request: Request, username: str):
@@ -1927,7 +2010,7 @@ def create_app():
             flash(request, "该用户的登录会话已撤销，下次操作需要重新登录。", "success")
         except UserStoreError as exc:
             flash(request, str(exc), "error")
-        return redirect("/settings#users")
+        return redirect(settings_back_target(form, "/settings#users"))
 
     @app.post("/admin/users/{username}/delete")
     async def delete_admin_user(request: Request, username: str):
@@ -1944,7 +2027,7 @@ def create_app():
                 flash(request, "普通用户不存在。", "error")
         except UserStoreError as exc:
             flash(request, str(exc), "error")
-        return redirect("/settings#users")
+        return redirect(settings_back_target(form, "/settings#users"))
 
     def console_context(request, *, with_admin_data=False, with_ops=True):
         current = principal(request)
@@ -2015,36 +2098,70 @@ def create_app():
             "accounts": list((ops.get("send_console") or {}).get("accounts") or []),
         }
 
+    def remember_setup_login(request, current, account):
+        ref = str(account.get("account_ref") or "")
+        if not ref or not request.session.get("setup_run_token"):
+            return
+        if current.get("role") == "admin":
+            if account_owner_username(ref):
+                return
+        elif ref not in current.get("account_refs", []):
+            return
+        request.session["setup_account_ref"] = ref
+
+    def setup_url(account_ref="", *, step=None, legacy=False):
+        query = {}
+        if step is not None:
+            query["step"] = step
+        if account_ref:
+            query["account" if legacy else "account_ref"] = account_ref
+        return "/setup" + ("?" + urlencode(query) if query else "")
+
+    def read_account_setup(request, selected_ref):
+        from core.personal_streak import account_options, preferences
+        from webui.setup_flow import setup_state
+        from webui.users import _web_users_lock
+
+        with _web_users_lock():
+            current = principal(request)
+            if not current:
+                return None, []
+            visible_accounts = get_visible_accounts(current)
+            options = account_options(current)
+            own_refs = {option["account_ref"] for option in options}
+            accounts = [account for account in visible_accounts if account.get("account_ref") in own_refs]
+            state = setup_state(accounts, {}, selected_ref)
+            if state["setup_account"]:
+                ref = state["setup_account"]["account_ref"]
+                state = setup_state(accounts, preferences(current, ref), ref)
+            return state, options
+
     @app.get("/setup", response_class=HTMLResponse)
     async def setup_page(request: Request):
-        maybe_redirect = require_user(request)
-        if maybe_redirect:
-            return maybe_redirect
-        # The guide is also the manual help page.  Only an explicit restart
-        # creates cross-page progress, so viewing help (including from an old
-        # tab) cannot resurrect a completed run.
-        if request.query_params.get("restart") == "1":
-            request.session["setup_in_progress"] = True
-            request.session["setup_run_token"] = secrets.token_urlsafe(24)
-            request.session.pop("setup_account_ref", None)
-        from core.personal_streak import preferences
-        from webui.setup_flow import setup_state, requested_step
-        current = principal(request)
-        accounts = await asyncio.to_thread(get_visible_accounts, current)
-        profile = await asyncio.to_thread(preferences, current)
-        active = bool(request.session.get("setup_in_progress"))
-        selected = str(request.query_params.get("account", request.session.get("setup_account_ref", "")))
-        state = setup_state(accounts, profile, selected)
+        from webui.setup_flow import requested_step
+
+        params = request.query_params
+        requested_ref = params.get("account_ref", params.get("account", request.session.get("setup_account_ref", "")))
+        restart = params.get("restart") == "1"
+        state, options = await asyncio.to_thread(read_account_setup, request, str(requested_ref).strip())
+        if state is None:
+            return redirect("/login")
+        # The guide is also a help page; only a restart or an accountless
+        # sign-in starts cross-page progress. A help visit never reopens a run.
+        if restart:
+            start_setup(request)
         account = state["setup_account"]
-        # Remember the account shown by help as well, so a removed selection is
-        # reported rather than silently falling through to another account.
-        # This is selection only; it never marks a guide run as active.
-        if account:
-            request.session["setup_account_ref"] = account["account_ref"]
+        ref = account["account_ref"] if account else ""
+        if ref:
+            request.session["setup_account_ref"] = ref
+        step = requested_step(request.query_params.get("step"), state)
+        legacy = "account" in request.query_params and "account_ref" not in request.query_params
         return render_template(request, "setup.html", {
-            **state, "accounts": accounts, "flash": pop_flash(request),
-            "setup_run_token": request.session.get("setup_run_token", "") if active else "",
-            "step": requested_step(request.query_params.get("step"), state),
+            **state, "account_options": options, "flash": pop_flash(request),
+            "setup_run_token": request.session.get("setup_run_token", ""),
+            "step": step, "setup_urls": {value: setup_url(ref, step=value, legacy=legacy) for value in range(1, 5)},
+            "setup_plan_url": streak_preferences_url(ref),
+            "setup_accounts_url": "/accounts?" + urlencode({"_anchor": "account-" + ref}) if ref else "/accounts",
         })
 
     @app.post("/setup/finish")
@@ -2055,9 +2172,7 @@ def create_app():
         form = await request.form()
         if not validate_csrf(request, str(form.get("csrf_token", ""))):
             return Response("Invalid CSRF token", status_code=403)
-        from core.personal_streak import preferences
-        from webui.setup_flow import setup_state, setup_binding_revision
-        current = principal(request)
+        from webui.setup_flow import setup_binding_revision
         selected_ref = str(form.get("account_ref", "")).strip()
         expected_revision = str(form.get("binding_revision", "")).strip()
         submitted_run_token = str(form.get("setup_run_token", ""))
@@ -2073,19 +2188,25 @@ def create_app():
         if (shared and (not selected_ref or not expected_revision)) or revision_invalid:
             flash(request, "这个引导页面已过期，请重新打开当前步骤后再完成。", "warning")
             return redirect("/setup")
-        state = setup_state(
-            await asyncio.to_thread(get_visible_accounts, current),
-            await asyncio.to_thread(preferences, current),
-            selected_ref or str(request.session.get("setup_account_ref", "")),
-        )
-        if expected_revision and state["setup_account"] and not hmac.compare_digest(expected_revision, setup_binding_revision(state["setup_account"])):
+        selection = selected_ref or str(request.session.get("setup_account_ref", ""))
+        state, _ = await asyncio.to_thread(read_account_setup, request, selection)
+        if state is None:
+            return redirect("/login")
+        account = state["setup_account"]
+        if expected_revision and account and not hmac.compare_digest(expected_revision, setup_binding_revision(account)):
             flash(request, "这个账号的登录身份已更新，请重新检查当前步骤后再完成。", "warning")
-            return redirect("/setup?account=" + quote(selected_ref, safe=""))
+            return redirect(setup_url(account["account_ref"], legacy="setup_account_scoped" not in form))
         if not state["can_finish"]:
             flash(request, state["setup_blocked_reason"], "warning")
-            return redirect("/setup?step=" + str(state["suggested_step"]))
+            # Old hand-written posts keep their historical redirect; current
+            # form submissions return to the account they actually checked.
+            return redirect(setup_url(selection if "setup_account_scoped" in form else "", step=state["suggested_step"]))
         if state["login_pending"]:
             flash(request, "配置已保存，登录状态仍待确认；请在账号页查看核验结果。", "warning")
+        elif not state["account_enabled"]:
+            flash(request, "设置完成。这个抖音账号仍已停用，可在账号页启用。", "success")
+        elif state["paused_without_template"]:
+            flash(request, "已保存暂停的发送安排；发送前请先设置消息模板。", "success")
         elif not state["automatic_enabled"]:
             flash(request, "设置完成。自动发送已暂停，需要时可以手动发送。", "success")
         else:
@@ -2100,14 +2221,106 @@ def create_app():
         maybe_redirect = require_user(request)
         if maybe_redirect:
             return maybe_redirect
-        return render_template(request, "dashboard.html", await asyncio.to_thread(console_context, request))
+
+        def build_dashboard_context():
+            from webui import v3view
+            from webui.ops import get_send_console_snapshot
+            from core import flame_sync
+            context = console_context(request)
+            refs = [x["account_ref"] for x in (context.get("accounts") or []) if x.get("account_ref")]
+            send_snapshot = get_send_console_snapshot(refs) if refs else {"summary": {}, "accounts": []}
+            context["today_view"] = v3view.dashboard_view(
+                context.get("accounts") or [],
+                send_snapshot,
+                get_config(force_reload=True),
+                task_run_lock_status().get("running", False),
+            )
+            try:
+                allowed_refs = set(refs)
+                visible_accounts = [
+                    a for a in (get_userData(force_reload=True) or [])
+                    if isinstance(a, dict) and a.get("account_ref") in allowed_refs
+                ]
+                auto = flame_sync.maybe_auto_sync(visible_accounts)
+                context["today_view"]["flameAutoSync"] = bool(
+                    auto.get("started") or auto.get("running") or flame_sync.is_running()
+                )
+            except Exception:
+                logger.warning("Auto flame sync scheduling failed", exc_info=True)
+                context["today_view"]["flameAutoSync"] = False
+            return context
+
+        return render_template(request, "dashboard.html", await asyncio.to_thread(build_dashboard_context))
 
     @app.get("/accounts", response_class=HTMLResponse)
     async def accounts_page(request: Request):
         maybe_redirect = require_user(request)
         if maybe_redirect:
             return maybe_redirect
-        return render_template(request, "accounts.html", await asyncio.to_thread(console_context, request, with_ops=False))
+        from webui.lite import plan_labels
+        context = await asyncio.to_thread(console_context, request, with_ops=False)
+        context['plans'] = await asyncio.to_thread(plan_labels, context['principal'])
+        return render_template(request, "accounts.html", context)
+
+    @app.get('/me', response_class=HTMLResponse)
+    async def my_page(request: Request):
+        denied = require_user(request)
+        if denied:
+            return denied
+
+        def read_me_info():
+            current = principal(request)
+            cfg = get_config(force_reload=True) or {}
+            info = {"library_count": len(cfg.get("sharedTemplates") or [])}
+            variants = (cfg.get("sendStrategy") or {}).get("messageVariants") or []
+            info["variant_count"] = len(variants) or (1 if cfg.get("messageTemplate") else 0)
+            try:
+                ops = scoped_ops_snapshot(request)
+                summary = ((ops.get("send_console") or {}).get("summary") or {})
+                info["confirmed"] = summary.get("today_confirmed_targets", 0)
+                info["total"] = summary.get("total_targets", 0)
+                info["daily_schedule"] = ops.get("daily_schedule") or ""
+                info["task_running"] = bool((ops.get("task_lock") or {}).get("running"))
+            except Exception:
+                logger.warning("me summary snapshot unavailable", exc_info=True)
+            if current and current.get("role") == "admin":
+                try:
+                    info["notify_enabled"] = bool(notify.notifications_view(cfg.get("notifications")).get("enabled"))
+                    info["web_user_count"] = len(get_web_users())
+                except Exception:
+                    logger.warning("me admin info unavailable", exc_info=True)
+            return info
+
+        me_info = await asyncio.to_thread(read_me_info)
+        return render_template(request, 'me.html', {'flash': pop_flash(request), 'me_info': me_info})
+
+    @app.get('/today', response_class=HTMLResponse)
+    async def today_page(request: Request):
+        from webui.lite import records
+        from webui.ops import get_send_console_snapshot
+        denied = require_user(request)
+        if denied:
+            return denied
+        ref = request.query_params.get('ref', '')
+        origin = request.query_params.get('from', 'home')
+        if origin not in ('accounts', 'me', 'home'):
+            origin = 'home'
+        current = principal(request)
+
+        def read():
+            accounts = get_visible_accounts(current, get_userData(force_reload=True))
+            if ref:
+                accounts = [x for x in accounts if x['account_ref'] == ref]
+                if len(accounts) != 1:
+                    return None
+            snapshot = get_send_console_snapshot([x['account_ref'] for x in accounts])
+            return records(accounts, snapshot, get_config(force_reload=True), task_run_lock_status()['running'])
+
+        rows = await asyncio.to_thread(read)
+        live = principal(request)
+        if rows is None or not live or any(current.get(k) != live.get(k) for k in ('username','role','session_id','account_refs')):
+            return Response(status_code=403)
+        return render_template(request, 'today.html', dict(rows=rows, origin=origin, ref=ref, flash=pop_flash(request)))
 
     @app.get("/accounts/{unique_id}/picker-cache")
     async def account_picker_cache(request: Request, unique_id: str):
@@ -2171,7 +2384,82 @@ def create_app():
             context["relogin_account"] = None
         if context["relogin_account"] and requested_generation and account_identity.account_login_generation(context["relogin_account"]) != requested_generation:
             return PlainTextResponse("Account login changed", status_code=409)
+        context["manual_port"] = manual_port
         return render_template(request, "login_workspace.html", context)
+
+    @app.get("/manual-login", response_class=HTMLResponse)
+    async def manual_login_page(request: Request):
+        if not principal(request):
+            return PlainTextResponse("请先在控制台登录，再从登录工作区进入。", status_code=401)
+        await _expire_login_workspace()
+        _, active, owns = login_lock_owner(request)
+        if not owns or not active:
+            return PlainTextResponse("请返回控制台申请登录工作区。", status_code=423)
+        # Rebuild the destination from the owned lease. Never accept a
+        # redirect URL or a workspace ticket from a query parameter.
+        params = {}
+        if active.get("account_ref"):
+            params = {"relogin_ref": active["account_ref"], "generation": active.get("login_generation", "")}
+        return render_template(request, "manual_login.html", {
+            "ticket": active["ticket"], "console_port": console_port if manual_port else 0,
+            "return_path": "/login-workspace" + ("?" + urlencode(params) if params else ""),
+        })
+
+    @app.get("/templates", response_class=HTMLResponse)
+    async def library_page(request: Request):
+        denied = require_user(request)
+        if denied:
+            return denied
+        data = await asyncio.to_thread(get_config, force_reload=True)
+        return render_template(request, "library.html", {
+            "library": data.get("sharedTemplates", []),
+            "flash": request.session.pop("flash", None),
+        })
+
+    @app.post("/admin/templates")
+    async def publish_template(request: Request):
+        from core import interactive_emoji
+
+        denied = require_admin(request)
+        if denied:
+            return denied
+        form = await request.form()
+        if not validate_csrf(request, str(form.get("csrf_token", ""))):
+            return Response("Invalid CSRF token", status_code=403)
+        action = form.get("action", "publish")
+        name = str(form.get("name", "")).strip()
+        lines = [x.strip() for x in str(form.get("body", "")).splitlines() if x.strip()]
+        key = str(form.get("key", ""))
+
+        def mutate(config):
+            rows = list(config.get("sharedTemplates", []))
+            if action == "remove":
+                kept = [row for row in rows if row["key"] != key]
+                if len(kept) == len(rows):
+                    return "此模板已经下架。", False
+                config["sharedTemplates"] = kept
+            elif action == "publish":
+                if not 1 <= len(name) <= 40 or not 1 <= len(lines) <= 20 or any(len(x) > 500 for x in lines):
+                    return "请输入 1–40 字名称和 1–20 条候选消息，每条最多 500 字。", False
+                if any('[互动表情:' in x and not interactive_emoji.label_for(x) for x in lines):
+                    return "互动表情请独占一行，只支持续火花、比心、在干嘛。", False
+                if len(set(lines)) != len(lines) or any(row["name"] == name for row in rows):
+                    return "模板名或候选消息重复，请检查。", False
+                if len(rows) >= 100:
+                    return "模板库已满，请先下架不用的模板。", False
+                rows.append({"key": uuid.uuid4().hex, "name": name, "lines": lines})
+                config["sharedTemplates"] = rows
+            else:
+                return "未知操作。", False
+            return "", True
+
+        denied = require_admin(request)
+        if denied:
+            return denied
+        error = await asyncio.to_thread(update_config, mutate, force_reload=True)
+        flash(request, error or ("已下架，已有账号副本保持不变。" if action == "remove" else "已发布到公共模板库。"),
+              "error" if error else "success")
+        return redirect("/templates")
 
     @app.get("/settings", response_class=HTMLResponse)
     async def settings_page(request: Request):
@@ -2200,6 +2488,150 @@ def create_app():
             "settings.html",
             context,
         )
+
+    async def me_panel_context(request: Request):
+        context = await asyncio.to_thread(console_context, request, with_admin_data=True)
+        live = await run_auth_read(principal, request)
+        current = principal(request)
+        if not live or any(live.get(key) != current.get(key) for key in ("username", "role", "session_id")):
+            return None
+        if current["role"] == "admin":
+            context["registration"] = registration.policy()
+            context["invitations"] = registration.invitations()
+            context["notify"] = notify.notifications_view(get_config(force_reload=True).get("notifications"))
+        identity = passkey_identity(current["username"]) if passkeys else None
+        context["passkey_list"] = await run_credential_work(passkeys.list_keys, identity) if identity else []
+        live = await run_auth_read(principal, request)
+        current = principal(request)
+        if not live or any(live.get(key) != current.get(key) for key in ("username", "role", "session_id")):
+            return None
+        context['summary'] = ((context.get('ops') or {}).get('send_console') or {}).get('summary') or {}
+        return context
+
+    async def render_me_panel(request, *, title, sub, sections, width=780, links=None):
+        context = await me_panel_context(request)
+        if context is None:
+            return redirect('/login')
+        context.update(panel_title=title, panel_sub=sub, panel_sections=sections, panel_width=width, panel_links=links)
+        return render_template(request, 'me_panel.html', context)
+
+    @app.get('/me/templates', response_class=HTMLResponse)
+    async def me_templates_page(request: Request):
+        maybe_redirect = require_user(request)
+        if maybe_redirect:
+            return maybe_redirect
+        context = await me_panel_context(request)
+        if context is None:
+            return redirect('/login')
+        cfg = context.get('runtime_config') or get_config(force_reload=True) or {}
+        variants = (cfg.get('sendStrategy') or {}).get('messageVariants') or []
+        context['variant_count'] = len(variants) or (1 if cfg.get('messageTemplate') else 0)
+        return render_template(request, 'me_templates.html', context)
+
+    @app.get('/me/notify', response_class=HTMLResponse)
+    async def me_notify_page(request: Request):
+        maybe_redirect = require_admin(request)
+        if maybe_redirect:
+            return maybe_redirect
+        return await render_me_panel(request, title='消息通知', sub='推送任务异常和每日汇总到下列机器人；仅管理员可见。', sections=['_panel_notify.html'])
+
+    @app.get('/me/users', response_class=HTMLResponse)
+    async def me_users_page(request: Request):
+        maybe_redirect = require_admin(request)
+        if maybe_redirect:
+            return maybe_redirect
+        return await render_me_panel(request, title='成员与邀请', sub='账号按成员归属隔离；普通成员只能看到自己名下的抖音号。', sections=['_panel_users.html', 'registration_settings.html'], width=860)
+
+    @app.get('/me/security', response_class=HTMLResponse)
+    async def me_security_page(request: Request):
+        maybe_redirect = require_user(request)
+        if maybe_redirect:
+            return maybe_redirect
+        return await render_me_panel(request, title='登录安全', sub='Passkey（通行密钥）使用指纹或面容登录，不需要记密码。', sections=['passkeys.html', '_panel_password.html'])
+
+    @app.get('/me/schedule', response_class=HTMLResponse)
+    async def me_schedule_page(request: Request):
+        maybe_redirect = require_admin(request)
+        if maybe_redirect:
+            return maybe_redirect
+        return await render_me_panel(request, title='全局发送设置', sub='设置默认发送时段与自动发送窗口。', sections=['_panel_schedule.html'])
+
+    @app.get('/me/ops', response_class=HTMLResponse)
+    async def me_ops_page(request: Request):
+        maybe_redirect = require_admin(request)
+        if maybe_redirect:
+            return maybe_redirect
+        return await render_me_panel(request, title='运维操作', sub='手动补发与代理维护。', sections=['_panel_ops.html'])
+
+    @app.get('/me/system', response_class=HTMLResponse)
+    async def me_system_page(request: Request):
+        maybe_redirect = require_admin(request)
+        if maybe_redirect:
+            return maybe_redirect
+        return await render_me_panel(request, title='系统参数', sub='路径、登录工作区接口、网络出口和管理员密码。', sections=['_panel_system.html'])
+
+    @app.get('/api/flame-sync-status')
+    async def flame_sync_status_route(request: Request):
+        maybe_redirect = require_user(request)
+        if maybe_redirect:
+            return maybe_redirect
+        from core import flame_sync
+        allowed = principal_account_refs(request)
+        accounts = [
+            a for a in (get_userData(force_reload=True) or [])
+            if isinstance(a, dict) and (allowed is None or a.get('account_ref') in allowed)
+        ]
+        missing = flame_sync.missing_today_snapshot_refs(accounts)
+        return JSONResponse({'running': flame_sync.is_running(), 'syncedToday': not missing, 'missingCount': len(missing)})
+
+    @app.get('/api/flame-rows')
+    async def flame_rows_route(request: Request):
+        maybe_redirect = require_user(request)
+        if maybe_redirect:
+            return maybe_redirect
+        from webui import ops as ops_module, v3view
+        allowed = principal_account_refs(request)
+        accounts = [
+            a for a in (get_userData(force_reload=True) or [])
+            if isinstance(a, dict) and a.get('enabled', True) and (allowed is None or a.get('account_ref') in allowed)
+        ]
+        refs = [a.get('account_ref') for a in accounts if a.get('account_ref')]
+
+        def build_rows():
+            snap = ops_module.get_send_console_snapshot(refs) if refs else {'accounts': []}
+            tv = v3view.dashboard_view(accounts, snap, get_config(force_reload=True), task_run_lock_status().get('running', False))
+            out = {}
+            for g in tv.get('groups') or []:
+                for it in g.get('targetRows') or []:
+                    out[it['itemKey']] = {
+                        'flameState': it.get('flameState'),
+                        'flameDays': it.get('flameDays'),
+                        'stale': bool(it.get('flameStale')),
+                        'lit': bool(it.get('lit')),
+                        'flameSub': it.get('sub') or '',
+                        'sentMessage': it.get('sentMessage') or '',
+                    }
+            return out
+
+        rows_map = await asyncio.to_thread(build_rows)
+        return JSONResponse({'ok': True, 'rows': rows_map})
+
+    @app.post('/flame-sync')
+    async def sync_flame_snapshots_route(request: Request):
+        maybe_redirect = require_user(request)
+        if maybe_redirect:
+            return maybe_redirect
+        form = await request.form()
+        if not validate_csrf(request, str(form.get('csrf_token', ''))):
+            return Response('Invalid CSRF token', status_code=403)
+        refs = principal_account_refs(request)
+        from core import flame_sync
+        started = flame_sync.schedule_background_sync(account_refs=refs, delay_seconds=1)
+        if started:
+            flash(request, '正在后台同步火花天数与火苗状态（约 30–45 秒），页面会自动刷新。', 'success')
+        else:
+            flash(request, '火花状态正在同步中，完成后页面会自动刷新。', 'info')
+        return redirect('/?flame_sync=1')
 
     @app.get("/ops/send-console", response_class=HTMLResponse)
     async def send_console_page(request: Request):
@@ -2359,9 +2791,22 @@ def create_app():
                 status_code=access_error,
             )
         if account:
+            saved_ref = str(account.get("account_ref") or "")
+            bindings = friend_identity.binding_summary(account)
+            warning = bindings["text"] if bindings["pending"] else ""
             if ajax:
-                return JSONResponse({"ok": True, "message": "账号设置已保存。", "edit_revision": account_edit_revision(account), "account": {"account_ref": account.get("account_ref"), "unique_id": account.get("unique_id"), "username": account.get("username"), "target_count": len(account.get("targets") or []), "enabled": bool(account.get("enabled", True))}})
-            flash(request, f"已保存账号 {account['username']}，共 {len(account.get('targets') or [])} 个发送目标。", "success")
+                return JSONResponse({
+                    "ok": True, "message": "账号设置已保存。" + warning,
+                    "edit_revision": account_edit_revision(account),
+                    "account": {"account_ref": saved_ref, "unique_id": account.get("unique_id"),
+                                "username": account.get("username"), "bindings": bindings,
+                                "target_count": len(account.get("targets") or []),
+                                "enabled": bool(account.get("enabled", True))},
+                })
+            flash(request, f"已保存账号 {account['username']}，共 {len(account.get('targets') or [])} 个发送目标。" + warning,
+                  "warning" if warning else "success")
+            if saved_ref:
+                return redirect("/accounts?" + urlencode({"_anchor": "account-" + saved_ref}))
         else:
             flash(request, "Account not found.", "error")
 
@@ -2410,13 +2855,30 @@ def create_app():
     # record's next refresh. Historical rows can share one platform UID.
     friend_refresh_jobs: dict[str, dict] = {}
 
+    def _record_refresh_error(account, category):
+        def mutate(accounts):
+            target = account_by_ref(accounts, account.get("account_ref"))
+            if not account_identity.same_login_snapshot(target, account):
+                return None, False
+            session_check.record_check(target, "refresh", category)
+            return None, True
+
+        try:
+            update_user_data(mutate, force_reload=True)
+        except Exception:
+            # Keep the original refresh failure and let the job reach a terminal state.
+            logger.exception("Cannot persist friend refresh failure category=%s", category)
+
     def _write_friend_cache(account_ref, friends, updated_at, snapshot):
         def mutate(accounts):
             target = account_by_ref(accounts, account_ref)
             if not account_identity.same_login_snapshot(target, snapshot):
                 return False, False
+            if session_check.has_conflict(target):
+                return False, False
             target["friends_cache"] = list(friends)
             target["friends_cache_updated_at"] = updated_at
+            session_check.record_check(target, "refresh")
             return True, True
 
         return update_user_data(mutate, force_reload=True)
@@ -2442,6 +2904,7 @@ def create_app():
             return {}
         return {
             "uidCount": result["uidCount"],
+            "bindings": result.get("bindings"),
             "uidDataTrusted": result["uidDataTrusted"],
             "renamed": [
                 {"oldName": item["oldName"], "newName": item["newName"]}
@@ -2453,6 +2916,18 @@ def create_app():
                 if item["status"] == friend_identity.STATUS_MISSING
             ],
         }
+
+    def _refresh_message(friends, identity):
+        message = f"已刷新 {len(friends)} 个好友"
+        if not identity:
+            return message + "，身份索引未更新，请稍后重试。"
+        message += f" · 获取 {identity['uidCount']} 个好友 UID"
+        if not identity["uidDataTrusted"]:
+            message += "，身份数据不完整，请核对后再发送。"
+        bindings = identity.get("bindings") or {}
+        if bindings.get("pending"):
+            message += " " + bindings["text"]
+        return message
 
     def _refresh_snapshot_is_current(snapshot):
         current = account_by_ref(get_userData(force_reload=True), snapshot.get("account_ref", ""))
@@ -2538,6 +3013,7 @@ def create_app():
             return
         except FriendRefreshError as exc:
             category = exc.category or CATEGORY_STRUCTURE_CHANGED
+            await asyncio.to_thread(_record_refresh_error, account, category)
             logger.warning(
                 "Async friend refresh failed for %s category=%s: %s",
                 account.get("username", normalized_id),
@@ -2649,31 +3125,12 @@ def create_app():
             state="done",
             stage="done",
             friends=list(friends),
+            friendItems=next((picker_cache(a)["friendItems"] for a in (get_userData(force_reload=True) or []) if isinstance(a, dict) and a.get("account_ref") == account_ref), []),
             updatedAt=updated_at,
             scanComplete=scan_complete,
             indexUpdated=index_updated,
             identity=identity,
-            message=f"已刷新 {len(friends)} 个好友"
-            + ("，并已重建发送索引" if index_updated else ""),
-        )
-
-        # A complete friend refresh already proves the saved session is usable;
-        # a stale login_verification marker from an older check would only
-        # contradict that on the account card.
-        def clear_verification(accounts):
-            target = account_by_ref(accounts, account_ref)
-            if not target:
-                return None, False
-            check = dict(target.get("login_verification") or {})
-            if not check:
-                return None, False
-            if check.get("token") != (account.get("login_verification") or {}).get("token"):
-                return None, False
-            target.pop("login_verification", None)
-            return dict(target), True
-
-        await asyncio.to_thread(
-            update_user_data, clear_verification, force_reload=True
+            message=_refresh_message(friends, identity),
         )
 
     def _launch_friend_refresh_task(runner, normalized_id, account, username, *, account_ref, job):
@@ -2727,7 +3184,10 @@ def create_app():
     async def _wait_until_browser_is_free(deadline):
         loop = asyncio.get_running_loop()
         while loop.time() < deadline:
-            if not task_run_lock_status().get("running") and not get_login_lock():
+            # begin_release drops the lease before Chromium has actually closed.
+            if (get_workspace_state().get("phase") == "idle" and not get_login_lock()
+                    and not task_run_lock_status().get("running")
+                    and not (_friend_refresh_active or _group_refresh_active or _patrol_active)):
                 return True
             await asyncio.sleep(LOGIN_VERIFICATION_IDLE_POLL_SECONDS)
         return False
@@ -2739,49 +3199,61 @@ def create_app():
         async with login_verification_lock:
             # Counted from this account's turn, not from when it was queued.
             deadline = loop.time() + LOGIN_VERIFICATION_MAX_WAIT_SECONDS
-            if not await _wait_until_browser_is_free(deadline):
-                await asyncio.to_thread(
-                    write_login_verification,
-                    account_ref,
-                    token,
-                    "unverified",
-                    category="busy",
-                    reason="长时间没有空闲的浏览器可用于验证",
-                    generation=generation,
-                )
-                return
-            account = account_by_ref(get_userData(force_reload=True), account_ref)
-            if not account or (account.get("login_verification") or {}).get("token") != token:
-                return
-            if generation and account_identity.account_login_generation(account) != generation:
-                # A newer login superseded this check while it waited (A7).
-                return
-            # Only a page that shows the login is gone pauses the account; a
-            # timeout, a browser error or an unreadable identity is "unverified"
-            # and leaves sending alone (D12/Q4).
-            reason, category = "", ""
-            expected_uid = actual_uid = ""
-            try:
-                await asyncio.wait_for(
-                    verify_account_session(account, auth_only=True),
-                    timeout=LOGIN_VERIFICATION_TIMEOUT_SECONDS,
-                )
-                outcome = "verified"
-            except FriendRefreshError as exc:
-                category = exc.category or CATEGORY_STRUCTURE_CHANGED
-                reason = str(exc)
-                outcome = (
-                    "login_required"
-                    if category in streak_state.LOGIN_FAILURE_CATEGORIES
-                    else "unverified"
-                )
-            except asyncio.TimeoutError:
-                category, reason, outcome = CATEGORY_NETWORK_UNAVAILABLE, "验证登录态超时", "unverified"
-            except Exception as exc:  # noqa: BLE001 - any other failure is not a verdict
-                logger.warning("Background login verification errored: %s", exc)
-                category, reason, outcome = "verification_error", f"验证时出错：{exc}", "unverified"
-            if outcome == "verified":
-                outcome, category, reason, expected_uid, actual_uid = await check_saved_login_identity(account)
+            for pause in (0, *LOGIN_VERIFICATION_RETRY_DELAYS):
+                if pause:
+                    await asyncio.sleep(pause)
+                if not await _wait_until_browser_is_free(deadline):
+                    await asyncio.to_thread(
+                        write_login_verification,
+                        account_ref,
+                        token,
+                        "unverified",
+                        category="busy",
+                        reason="长时间没有空闲的浏览器可用于验证",
+                        generation=generation,
+                    )
+                    return
+                account = account_by_ref(get_userData(force_reload=True), account_ref)
+                pending = (account or {}).get("login_verification") or {}
+                if pending.get("token") != token or pending.get("state") != "verifying":
+                    return
+                if generation and account_identity.account_login_generation(account) != generation:
+                    # A newer login superseded this check while it waited (A7).
+                    return
+                # Only a page that shows the login is gone pauses the account; a
+                # timeout, a browser error or an unreadable identity is "unverified"
+                # and leaves sending alone (D12/Q4).
+                reason, category = "", ""
+                expected_uid = actual_uid = ""
+                try:
+                    await asyncio.wait_for(
+                        verify_account_session(account, auth_only=True),
+                        timeout=LOGIN_VERIFICATION_TIMEOUT_SECONDS,
+                    )
+                    outcome = "verified"
+                except FriendRefreshError as exc:
+                    category = exc.category or CATEGORY_STRUCTURE_CHANGED
+                    reason = str(exc)
+                    outcome = (
+                        "login_required"
+                        if category in streak_state.LOGIN_FAILURE_CATEGORIES
+                        else "unverified"
+                    )
+                except asyncio.TimeoutError:
+                    category, reason, outcome = CATEGORY_NETWORK_UNAVAILABLE, "验证登录态超时", "unverified"
+                except Exception as exc:  # noqa: BLE001 - any other failure is not a verdict
+                    logger.warning("Background login verification errored: %s", exc)
+                    category, reason, outcome = "verification_error", "暂时无法完成登录验证", "unverified"
+                if outcome == "verified":
+                    outcome, category, reason, expected_uid, actual_uid = await check_saved_login_identity(account)
+                # The friends layer wraps launch errors. Retry only contention,
+                # never quarantine, cleanup failures or an explicit logout.
+                busy = category == "browser_resource_unavailable" and any(
+                    code in reason for code in ("capacity_busy", "startup_busy", "profile_busy"))
+                if busy:
+                    reason = "浏览器正在使用中，请稍后重试验证。"
+                if outcome != "unverified" or not (busy or category == CATEGORY_NETWORK_UNAVAILABLE):
+                    break
             logger.info(
                 "Background login verification: ref=%s outcome=%s category=%s",
                 account_ref,
@@ -2804,7 +3276,8 @@ def create_app():
             # The save used to start this refresh while the saver still held the
             # login workspace, so it never ran; here the browser is free.
             normalized_id = normalize_unique_id(saved.get("unique_id"))
-            if task_run_lock_status().get("running") or get_login_lock():
+            if (task_run_lock_status().get("running") or get_workspace_state().get("phase") != "idle"
+                    or session_check.has_conflict(saved) or not streak_state.preflight_account(saved)["healthy"]):
                 # The browser got busy during the check; the next manual or
                 # post-send refresh will pick the friend list up.
                 return
@@ -2849,6 +3322,33 @@ def create_app():
                     str(check.get("generation") or ""),
                     delay=LOGIN_VERIFICATION_RESTART_DELAY_SECONDS,
                 )
+
+    @app.post("/accounts/{unique_id}/retry-login")
+    async def retry_login(request: Request, unique_id: str):
+        if require_user(request):
+            return JSONResponse({"error": "请先登录平台"}, status_code=401)
+        form = await request.form()
+        if not validate_csrf(request, str(form.get("csrf_token", ""))):
+            return JSONResponse({"error": "请刷新页面后重试"}, status_code=403)
+        ref = str(form.get("account_ref") or "").strip()
+        generation = str(form.get("login_generation") or "")
+        if not ref or not generation:
+            return JSONResponse({"error": "请重新打开账号页"}, status_code=400)
+
+        current = principal(request)
+
+        def claim(accounts):
+            row, error = _account_request_selection(accounts, current, unique_id, ref)
+            if error or account_identity.account_login_generation(row) != generation:
+                return (None, error or 409), False
+            token = request_login_recheck(row)
+            return (token, None), bool(token)
+
+        token, error = await asyncio.to_thread(update_user_data, claim, force_reload=True)
+        if error or not token:
+            return JSONResponse({"error": "状态已变化，请刷新后核对。"}, status_code=error or 409)
+        _queue_login_verification(ref, token, generation)
+        return JSONResponse({"ok": True}, status_code=202)
 
     @app.post("/accounts/{unique_id}/friends/refresh/async")
     async def refresh_account_friend_list_async(request: Request, unique_id: str):
@@ -3049,6 +3549,32 @@ def create_app():
                 job["finishedAt"] = datetime.now().isoformat(timespec="seconds")
             _patrol_active.discard(normalized_id)
 
+    @app.post("/accounts/{unique_id}/acknowledge-dialog")
+    async def acknowledge_dialog(request: Request, unique_id: str):
+        maybe_redirect = require_user(request)
+        if maybe_redirect:
+            return maybe_redirect
+        form = await request.form()
+        if not validate_csrf(request, str(form.get("csrf_token", ""))):
+            return PlainTextResponse("Invalid CSRF token", status_code=403)
+        ref = str(form.get("account_ref", "")).strip()
+        checked_at = str(form.get("checked_at", ""))
+        if not ref or form.get("confirm") != "yes":
+            return PlainTextResponse("请先确认已处理弹窗。", status_code=400)
+        _, cleared, error = await asyncio.to_thread(
+            mutate_account_for_request, request, unique_id,
+            lambda row, _: session_check.acknowledge_dialog(row, checked_at),
+            account_ref=ref, login_generation=form.get("login_generation"),
+            generation_present="login_generation" in form,
+        )
+        if error:
+            return PlainTextResponse("账号已变化或无权操作。", status_code=error)
+        if cleared:
+            flash(request, "已解除弹窗暂停。其他发送限制仍然有效。", "success")
+        else:
+            flash(request, "无法解除暂停，请重新检查账号及发送限制。", "warning")
+        return redirect("/accounts?_anchor=account-" + quote(ref, safe=""))
+
     @app.post("/accounts/{unique_id}/patrol")
     async def patrol_account_now(request: Request, unique_id: str):
         maybe_redirect = require_user(request)
@@ -3200,6 +3726,7 @@ def create_app():
             )
         except FriendRefreshError as exc:
             category = exc.category or CATEGORY_STRUCTURE_CHANGED
+            await asyncio.to_thread(_record_refresh_error, account, category)
             logger.warning(
                 "Friend refresh failed for %s category=%s: %s",
                 account.get("username", normalized_id),
@@ -3279,6 +3806,9 @@ def create_app():
             del accounts
             if not account_identity.same_login_snapshot(updated_account, account["_refresh_snapshot"]):
                 raise account_identity.AccountChangedConcurrently("账号已更新或移除，本次旧刷新结果未保存。")
+            if session_check.has_conflict(updated_account):
+                raise account_identity.AccountChangedConcurrently("账号存在身份冲突，请重新登录。")
+            session_check.record_check(updated_account, "refresh")
             updated_account["friends_cache"] = friends
             updated_account["friends_cache_updated_at"] = updated_at
             return None
@@ -3334,13 +3864,13 @@ def create_app():
         return JSONResponse(
             {
                 "friends": friends,
+                "friendItems": next((picker_cache(a)["friendItems"] for a in (get_userData(force_reload=True) or []) if isinstance(a, dict) and a.get("unique_id") == unique_id), []),
                 "updated_at": updated_at,
                 "previous_updated_at": previous_updated_at,
                 "scan_complete": scan_complete,
                 "index_updated": index_updated,
                 "identity": identity,
-                "message": f"已刷新 {len(friends)} 个好友"
-                + ("，并已重建发送索引" if index_updated else ""),
+                "message": _refresh_message(friends, identity),
             }
         )
 
@@ -3650,92 +4180,180 @@ def create_app():
             return maybe_redirect
 
         form = await request.form()
+        is_ajax = (request.headers.get("x-requested-with") == "XMLHttpRequest") or form.get("ajax") == "1"
         if not validate_csrf(request, str(form.get("csrf_token", ""))):
+            if is_ajax:
+                return JSONResponse({"ok": False, "level": "error", "message": "会话校验失败，请刷新页面后重试。"}, status_code=403)
             return Response("Invalid CSRF token", status_code=403)
 
         target_name = str(form.get("target", "")).strip()
-        if not target_name:
-            flash(request, "Target is required for retry.", "error")
-            return redirect("/ops/send-console")
+        lite = 'lite_origin' in form
+        result_url = '/ops/send-console'
+        if lite:
+            origin = form.get('lite_origin')
+            if origin in ('home', 'accounts', 'me'):
+                result_url = '/today?' + urlencode({'ref': '' if origin == 'me' else str(form.get('account_ref') or ''), 'from': origin})
 
-        accounts, account, access_error = account_for_request(
-            request, unique_id,
+        def respond(level, message, status_code=200, **extra):
+            if is_ajax:
+                payload = {"ok": level == "success", "level": level, "message": message}
+                payload.update(extra)
+                return JSONResponse(payload, status_code=status_code)
+            flash(request, message, level)
+            return redirect(result_url)
+
+        if not target_name:
+            return respond("error", "Target is required for retry.", status_code=400)
+        if lite:
+            origin = form.get('lite_origin')
+            if origin not in ('home', 'accounts', 'me') or not str(form.get('account_ref') or '').strip():
+                return respond("error", "请求参数不完整，请刷新页面后重试。", status_code=400)
+
+        selection = dict(
             account_ref=str(form.get("account_ref") or request.query_params.get("ref") or "").strip() or None,
             login_generation=str(form.get("login_generation") if "login_generation" in form else request.query_params.get("generation", "")),
             require_generation_for_explicit_ref=True,
             generation_present="login_generation" in form or "generation" in request.query_params,
         )
+        _, account, access_error = account_for_request(request, unique_id, **selection)
         if access_error:
+            if is_ajax:
+                return JSONResponse({"ok": False, "level": "warning", "message": "账号不存在或状态已变化，请刷新页面。"}, status_code=403)
             return access_error
+        acknowledged = not lite and form.getlist("acknowledge_unknown_delivery") == ["yes"]
 
+        def requires_confirmation(account):
+            return not acknowledged and manual_retry_requires_ack(account, target_name)
+
+        def confirmation_required_response():
+            return respond(
+                "warning",
+                "上次是否送达尚未确认。请核对聊天记录，并勾选确认重复发送风险后再重试这一个目标。",
+                sendLabel="待确认", sendCls="warn", buttonText="发送", canRetry=False,
+            )
+
+        if requires_confirmation(account):
+            return confirmation_required_response()
         lock_status = task_run_lock_status()
         if lock_status.get("running"):
-            flash(request, "已有发送任务正在运行，本次单目标重试没有启动。请等当前任务结束后再试。", "warning")
-            return redirect("/ops/send-console")
-
-        account_copy = dict(account)
-        account_copy["targets"] = [target_name]
+            return respond("warning", "已有发送任务正在运行，本次手动发送未启动，请稍后再试。")
         config = manual_retry_config(get_config(force_reload=True))
+        if config.get("protocolDryRun"):
+            return respond("warning", "试运行期间不能发送。")
         channel = manual_retry_channel(config)
-        run_id = uuid.uuid4().hex
-        started_at = datetime.now(timezone.utc)
+        run_id = None
         run_status = "completed"
+        account_copy = dict(account, targets=[target_name])
 
         try:
             try:
                 with task_run_lock():
-                    # The retry has to use the same channel as the scheduled run;
-                    # a browser-only retry would contradict a protocol-primary
-                    # deployment and record evidence the operator cannot trust.
-                    if channel == "protocol":
-                        await run_protocol_tasks(
-                            config,
-                            [account_copy],
-                            None,
-                            run_id=run_id,
-                            allow_retry=True,
-                        )
-                    else:
-                        await run_browser_tasks(
-                            config,
-                            [account_copy],
-                            run_id=run_id,
-                            allow_retry=True,
-                        )
+                    _, fresh, access_error = account_for_request(request, unique_id, **selection)
+                    if access_error:
+                        return respond("warning", "账号状态已变化，本次未发送，请刷新页面。", status_code=409)
+                    if (account.get("account_ref") != fresh.get("account_ref")
+                            or account_identity.account_login_generation(account)
+                            != account_identity.account_login_generation(fresh)):
+                        return respond("warning", "账号登录已变化，本次未发送，请刷新页面。", status_code=409)
+                    if get_config(force_reload=True).get("protocolDryRun"):
+                        return respond("warning", "试运行期间不能发送。")
+                    if requires_confirmation(fresh):
+                        return confirmation_required_response()
+                    from core import personal_streak, tasks
+                    if lite:
+                        from webui.lite import binding_stamp
+                        stamp = binding_stamp(fresh, target_name)
+                        if (not personal_streak.unified_schedule_enabled() or not stamp or
+                                target_name not in (fresh.get('targets') or []) or stamp != form.get('recipient_stamp')):
+                            return respond("warning", "目标绑定或账号状态已变化，本次未发送，请刷新页面。", status_code=409)
+                    if personal_streak.unified_schedule_enabled():
+                        local_now = datetime.now(tasks._schedule_timezone(config))
+                        groups = personal_streak.account_groups(config, [fresh], manual=True)
+                        if groups:
+                            local_now = local_now.astimezone(tasks._schedule_timezone(groups[0][0]))
+                        bucket = tasks.manual_send_bucket(fresh, target_name, local_now, manual_override=True)
+                        if lite:
+                            from core import send_pause
+                            if (bucket not in ('failed', 'unsent') or send_pause.should_pause_sending(now=local_now)
+                                    or form.get('send_day') != local_now.date().isoformat()):
+                                return respond("warning", "该目标当前已处理、正在发送或页面已过期，本次未发送。",
+                                               sendLabel="发送中" if bucket is None else "未发送", sendCls="neutral",
+                                               buttonText="发送", canRetry=True)
+                        health = streak_state.preflight_account(fresh, local_now)
+                        risk_health = health.get('category') in ('platform_risk_8610', 'platform_risk_8101')
+                        unhealthy = (not health.get('healthy')) and health.get('category') != 'network_unavailable'
+                        from core import unified_schedule as _us_mod
+                        block_kind = _us_mod._account_block(fresh, local_now.date(), local_now)
+                        if (not groups or bucket in (None, 'blocked') or
+                                (unhealthy and not risk_health) or (block_kind and block_kind != 'platform_risk')):
+                            return respond("warning", "账号当前不具备发送条件（如登录失效或全局暂停），本次未发送。")
+                        if bucket == 'review' and not acknowledged:
+                            return confirmation_required_response()
+                    account_copy = dict(fresh, targets=[target_name])
+                    run_id = uuid.uuid4().hex
+                    started_at = datetime.now(timezone.utc)
+                    risk_token = streak_state.MANUAL_RISK_RETRY.set(True)
+                    try:
+                        if channel == "protocol":
+                            await run_protocol_tasks(
+                                config, [account_copy], None, run_id=run_id, allow_retry=True,
+                            )
+                        else:
+                            await run_browser_tasks(
+                                config, [account_copy], run_id=run_id, allow_retry=True,
+                            )
+                    finally:
+                        streak_state.MANUAL_RISK_RETRY.reset(risk_token)
             except Exception as exc:
                 run_status = "failed"
-                flash(request, f"Retry failed for {account.get('username', 'Account')} / {target_name}: {exc}", "error")
-                return redirect("/ops/send-console")
+                return respond("error", f"{account.get('username', 'Account')} / {target_name} 发送失败：{str(exc)[:120]}", status_code=500)
         finally:
-            try:
-                _append_streak_run_report(
-                    run_id,
-                    started_at,
-                    config,
-                    get_userData(force_reload=True),
-                    run_status=run_status,
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to append manual streak retry report for %s / %s",
-                    account.get("username", "Account"),
-                    target_name,
-                )
+            if run_id:
+                try:
+                    _append_streak_run_report(
+                        run_id, started_at, config, get_userData(force_reload=True), run_status=run_status,
+                    )
+                except Exception:
+                    logger.exception("Failed to append manual streak retry report", exc_info=True)
 
         updated_account = streak_state.find_matching_account(get_userData(force_reload=True), account_copy) or {}
         outcome, reason = manual_retry_evidence(updated_account, target_name, run_id)
         label = f"{account.get('username', 'Account')} / {target_name}"
+        extra = {"outcome": outcome, "target": target_name, "accountRef": account.get("account_ref") or ""}
         if outcome == "confirmed":
-            flash(request, f"已重试 {label}，并获得本次发送的强证据确认。", "success")
+            msg = f"已重试 {label}，并获得本次发送的强证据确认。"
+            extra.update(sendLabel="已发送", sendCls="ok", buttonText="已发送", canRetry=False, sub="已发送 · 火苗状态同步中…", flameSync=True)
+            try:
+                from core import flame_sync as _fsync
+                _fsync.schedule_background_sync(account_refs=[account.get("account_ref")], delay_seconds=3)
+            except Exception:
+                pass
         elif outcome == "receipt_only":
-            flash(request, f"{label} 本次已收到服务端回执，但页面尚未确认，请先核对聊天记录。", "warning")
+            msg = f"{label} 本次已收到服务端回执，但页面尚未确认，请先核对聊天记录。"
+            extra.update(sendLabel="已收回执", sendCls="warn", buttonText="已发送", canRetry=False, sub="收到服务端回执 · 待核对气泡")
+        elif outcome == "page_echo":
+            msg = f"{label} 本次只有页面回显，尚无服务端回执，请先核对聊天记录。"
+            extra.update(sendLabel="待确认", sendCls="neutral", buttonText="发送", canRetry=False, sub="仅页面回显 · 尚无服务端回执")
         elif outcome == "unconfirmed":
-            flash(request, f"{label} 本次发送结果待核验，请先核对聊天记录。", "warning")
+            msg = f"{label} 本次是否送达尚未确认。请先核对聊天记录，避免重复发送。"
+            extra.update(sendLabel="待确认", sendCls="warn", buttonText="发送", canRetry=False, sub="结果待核验 · 请先核对聊天记录")
+        elif outcome == "rejected":
+            msg = f"{label} 本次被服务端拒绝：{reason or '请查看发送明细。'}"
+            extra.update(sendLabel="发送失败", sendCls="bad", buttonText="重试", canRetry=True, sub=f"原因：{(reason or '平台拒收')[:28]}")
         elif outcome == "failed":
-            flash(request, f"{label} 本次重试失败：{reason or '请查看发送明细。'}", "error")
+            msg = f"{label} 本次重试失败：{reason or '请查看发送明细。'}"
+            extra.update(sendLabel="发送失败", sendCls="bad", buttonText="重试", canRetry=True, sub=f"原因：{(reason or '发送异常')[:28]}")
         else:
-            flash(request, f"{label} 本次没有可归属的发送结果；旧记录仅供参考，请查看发送明细。", "warning")
-        return redirect("/ops/send-console")
+            msg = f"{label} 本次没有可归属的发送结果；旧记录仅供参考，请查看发送明细。"
+            extra.update(sendLabel="未发送", sendCls="warn", buttonText="重试", canRetry=True, sub="未获取到本次发送结果")
+
+        if is_ajax:
+            extra["level"] = "success" if outcome == "confirmed" else ("error" if outcome in ("rejected", "failed") else "warning")
+            extra["ok"] = outcome == "confirmed"
+            return JSONResponse({"ok": extra["ok"], "level": extra["level"], "message": msg, **extra})
+        flash_level = {"confirmed": "success", "receipt_only": "warning", "page_echo": "warning", "unconfirmed": "warning", "rejected": "error", "failed": "error"}.get(outcome, "warning")
+        flash(request, msg, flash_level)
+        return redirect(result_url)
 
     @app.post("/accounts/{unique_id}/mark-target-unconfirmed")
     async def mark_account_target_unconfirmed(request: Request, unique_id: str):
@@ -3796,7 +4414,7 @@ def create_app():
         update_config(mutate, force_reload=True)
 
         flash(request, "Runtime config saved.", "success")
-        return redirect("/settings#messages")
+        return redirect(settings_back_target(form, "/settings#messages"))
 
     @app.post("/settings")
     async def save_panel_settings(request: Request):
@@ -3814,7 +4432,7 @@ def create_app():
         if str(form.get("new_password", "")):
             if not await confirm_password(request, current["username"], str(form.get("current_password", ""))):
                 flash(request, "当前密码不正确或尝试次数过多，设置未保存。", "error")
-                return redirect("/settings#system")
+                return redirect(settings_back_target(form, "/settings#system"))
 
         ui_port = None
         if "ui_port" in form:
@@ -3823,10 +4441,10 @@ def create_app():
                 ui_port = int(port_text)
             except (TypeError, ValueError):
                 flash(request, "管理面板端口必须是 1 到 65535 的整数，设置未保存。", "error")
-                return redirect("/settings#system")
+                return redirect(settings_back_target(form, "/settings#system"))
             if not 1 <= ui_port <= 65535:
                 flash(request, "管理面板端口必须在 1 到 65535 之间，设置未保存。", "error")
-                return redirect("/settings#system")
+                return redirect(settings_back_target(form, "/settings#system"))
 
         def save_settings():
             from filelock import FileLock
@@ -3841,7 +4459,7 @@ def create_app():
                     settings["ops_log_file"] = str(resolve_log_file(str(form.get("ops_log_file", settings.get("ops_log_file", ""))).strip()))
                 except ValueError as exc:
                     flash(request, str(exc), "error")
-                    return redirect("/settings#system")
+                    return redirect(settings_back_target(form, "/settings#system"))
                 settings["proxy_refresh_script"] = str(form.get("proxy_refresh_script", settings.get("proxy_refresh_script", ""))).strip()
                 settings["login_desktop_api_url"] = str(
                     form.get("login_desktop_api_url", settings.get("login_desktop_api_url", "http://127.0.0.1:18090"))
@@ -3856,17 +4474,17 @@ def create_app():
                 if new_password:
                     if new_password != confirm_new_password:
                         flash(request, "Admin password was not updated because the confirmation did not match.", "error")
-                        return redirect("/settings#system")
+                        return redirect(settings_back_target(form, "/settings#system"))
                     problem = password_problem(new_password, settings.get("admin_username", "admin"))
                     if problem:
                         flash(request, f"管理员密码未修改：{problem}", "error")
-                        return redirect("/settings#system")
+                        return redirect(settings_back_target(form, "/settings#system"))
                 save_app_settings(settings)
                 if new_password:
                     update_admin_password(new_password)
 
                 flash(request, "Panel settings saved.", "success")
-                return redirect("/settings#system")
+                return redirect(settings_back_target(form, "/settings#system"))
 
         async with credential_slot(app):
             return await run_credential_work(save_settings)
@@ -3898,7 +4516,7 @@ def create_app():
         if request.headers.get("x-requested-with") == "XMLHttpRequest":
             request.session.pop("flash", None)
             return JSONResponse({"message": message, "level": "error" if errors else "success"})
-        return redirect("/settings#notify")
+        return redirect(settings_back_target(form, "/settings#notify"))
 
     @app.post("/settings/notifications/test")
     async def test_notification_channel(request: Request):
@@ -3913,7 +4531,7 @@ def create_app():
         channel = str(form.get("channel", "")).strip()
         if channel not in notify.CHANNEL_NAMES:
             flash(request, "未知推送渠道，测试没有发送。", "error")
-            return redirect("/settings#notify")
+            return redirect(settings_back_target(form, "/settings#notify"))
 
         # Test uses the saved config, so unsaved edits are not sent.
         saved = get_config(force_reload=True).get("notifications")
@@ -3923,7 +4541,32 @@ def create_app():
         if request.headers.get("x-requested-with") == "XMLHttpRequest":
             request.session.pop("flash", None)
             return JSONResponse({"message": message, "level": level})
-        return redirect("/settings#notify")
+        return redirect(settings_back_target(form, "/settings#notify"))
+
+    async def _manual_unsent_runnable_count(refs):
+        from core import tasks as core_tasks
+        from utils.config import get_config, get_userData
+        cfg = get_config(force_reload=True) or {}
+        now_local = datetime.now(core_tasks._schedule_timezone(cfg))
+        accounts = get_userData(force_reload=True) or []
+        ref_set = set(refs) if refs is not None else None
+        count = 0
+        for a in accounts:
+            if not isinstance(a, dict) or not a.get('enabled', True):
+                continue
+            if ref_set is not None and a.get('account_ref') not in ref_set:
+                continue
+            for t in (a.get('targets') or []):
+                if core_tasks.manual_send_bucket(a, t, now_local) == 'unsent':
+                    count += 1
+        return count
+
+    @app.get('/api/task-status')
+    async def api_task_status(request: Request):
+        if not principal(request):
+            return JSONResponse({'error': 'Unauthorized'}, status_code=401, headers={'Cache-Control': 'no-store'})
+        from webui import task_status as _task_status
+        return JSONResponse(await asyncio.to_thread(_task_status.current_status), headers={'Cache-Control': 'no-store'})
 
     @app.post("/ops/run-now")
     async def run_now(request: Request):
@@ -3932,19 +4575,47 @@ def create_app():
             return maybe_redirect
 
         form = await request.form()
+        is_ajax = (request.headers.get("x-requested-with") == "XMLHttpRequest") or form.get("ajax") == "1"
         if not validate_csrf(request, str(form.get("csrf_token", ""))):
+            if is_ajax:
+                return JSONResponse({"ok": False, "message": "会话校验失败，请刷新后重试。"}, status_code=403)
             return Response("Invalid CSRF token", status_code=403)
 
-        setup_redirect = await require_personal_messages(request)
+        refs, setup_redirect = await asyncio.to_thread(manual_send_scope, request, str(form.get("account_ref", "")).strip())
         if setup_redirect:
+            if is_ajax:
+                return JSONResponse({"ok": False, "message": "账号权限或绑定状态已变化，请刷新后重试。"}, status_code=403)
             return setup_redirect
-        refs = principal_account_refs(request)
-        pid = run_task_now(force_all=refs is None, account_refs=refs)
+        if refs is None:
+            msg = '已停用全部重发，请按目标状态选择补发。'
+            if is_ajax:
+                return JSONResponse({"ok": False, "message": msg})
+            flash(request, msg, 'warning')
+            return redirect('/ops/send-console')
+
+        from webui import task_status as _task_status
+        from webui.ops import get_send_console_snapshot
+        offset = await asyncio.to_thread(_task_status.report_offset_today)
+        snapshot = await asyncio.to_thread(get_send_console_snapshot, refs)
+        pre_confirmed = (snapshot.get('summary') or {}).get('today_confirmed_targets')
+        pid = await asyncio.to_thread(run_task_now, force_all=False, account_refs=refs)
         if pid == TASK_ALREADY_RUNNING:
-            flash(request, "已有发送任务正在运行，本次补发全部对象没有启动。请等当前任务结束后再试。", "warning")
+            msg = '已有发送任务正在运行，本次补发全部对象没有启动。请等当前任务结束后再试。'
+            if is_ajax:
+                return JSONResponse({"ok": False, "running": True, "message": msg})
+            flash(request, msg, 'warning')
         elif pid == -1:
-            flash(request, "Failed to start the full resend run. Check server logs for details.", "error")
+            msg = '后台任务启动失败，请查看日志。'
+            if is_ajax:
+                return JSONResponse({"ok": False, "message": msg})
+            flash(request, msg, 'error')
         else:
+            try:
+                _task_status.record_manual_start(pid, 'all', offset, pre_confirmed)
+            except Exception:
+                logger.warning('record manual task tracker failed', exc_info=True)
+            if is_ajax:
+                return JSONResponse({"ok": True, "started": True, "running": True, "pid": pid, "message": '后台补发任务已启动'})
             flash(request, f"已启动补发全部对象后台任务（pid {pid}）。这只表示任务已启动，实际成功数请刷新发送控制台查看。", "info")
         return redirect("/ops/send-console")
 
@@ -3955,21 +4626,48 @@ def create_app():
             return maybe_redirect
 
         form = await request.form()
+        is_ajax = (request.headers.get("x-requested-with") == "XMLHttpRequest") or form.get("ajax") == "1"
         if not validate_csrf(request, str(form.get("csrf_token", ""))):
+            if is_ajax:
+                return JSONResponse({"ok": False, "message": "会话校验失败，请刷新后重试。"}, status_code=403)
             return Response("Invalid CSRF token", status_code=403)
 
-        setup_redirect = await require_personal_messages(request)
+        refs, setup_redirect = await asyncio.to_thread(manual_send_scope, request, str(form.get("account_ref", "")).strip())
         if setup_redirect:
+            if is_ajax:
+                return JSONResponse({"ok": False, "message": "账号权限或绑定状态已变化，请刷新后重试。"}, status_code=403)
             return setup_redirect
-        refs = principal_account_refs(request)
-        pid = run_failed_retry_now(account_refs=refs)
+        from webui.ops import get_send_console_snapshot
+        from webui import task_status as _task_status
+        snapshot = await asyncio.to_thread(get_send_console_snapshot, refs)
+        if snapshot.get('unified') and not snapshot['summary']['manual_failed_targets']:
+            msg = '当前没有可批量补发的异常目标。结果待核对的请确认聊天记录后单独重试；账号暂停的请先恢复。'
+            if is_ajax:
+                return JSONResponse({"ok": False, "message": msg})
+            flash(request, msg, 'warning')
+            return redirect('/ops/send-console')
+        offset = await asyncio.to_thread(_task_status.report_offset_today)
+        pre_confirmed = (snapshot.get('summary') or {}).get('today_confirmed_targets')
+        pid = await asyncio.to_thread(run_failed_retry_now, account_refs=refs)
         if pid == TASK_ALREADY_RUNNING:
-            flash(request, "已有发送任务正在运行，本次补发未成功目标没有启动。请等当前任务结束后再试。", "warning")
+            msg = '已有发送任务在运行，补发异常任务未启动。'
+            if is_ajax:
+                return JSONResponse({"ok": False, "running": True, "message": msg})
+            flash(request, msg, 'warning')
         elif pid == -1:
-            flash(request, "Failed to start the failed-target retry run. Check server logs for details.", "error")
+            msg = '补发异常任务启动失败，请查看日志。'
+            if is_ajax:
+                return JSONResponse({"ok": False, "message": msg})
+            flash(request, msg, 'error')
         else:
-            flash(request, f"已启动补发未成功目标后台任务（pid {pid}）。这只表示任务已启动，实际成功数请刷新发送控制台查看。", "info")
-        return redirect("/ops/send-console")
+            try:
+                _task_status.record_manual_start(pid, 'failed', offset, pre_confirmed)
+            except Exception:
+                logger.warning('record manual task tracker failed', exc_info=True)
+            if is_ajax:
+                return JSONResponse({"ok": True, "started": True, "running": True, "pid": pid, "message": '后台补发异常任务已启动'})
+            flash(request, '已启动补发异常后台任务。实际结果请查看发送明细。', 'info')
+        return redirect('/ops/send-console')
 
     @app.post("/ops/run-unsent")
     async def run_unsent_retry(request: Request):
@@ -3978,20 +4676,48 @@ def create_app():
             return maybe_redirect
 
         form = await request.form()
+        is_ajax = (request.headers.get("x-requested-with") == "XMLHttpRequest") or form.get("ajax") == "1"
         if not validate_csrf(request, str(form.get("csrf_token", ""))):
+            if is_ajax:
+                return JSONResponse({"ok": False, "message": "会话校验失败，请刷新后重试。"}, status_code=403)
             return Response("Invalid CSRF token", status_code=403)
 
-        setup_redirect = await require_personal_messages(request)
+        refs, setup_redirect = await asyncio.to_thread(manual_send_scope, request, str(form.get("account_ref", "")).strip())
         if setup_redirect:
+            if is_ajax:
+                return JSONResponse({"ok": False, "message": "账号权限或绑定状态已变化，请刷新后重试。"}, status_code=403)
             return setup_redirect
-        refs = principal_account_refs(request)
-        pid = run_unsent_retry_now(account_refs=refs)
+        from webui.ops import get_send_console_snapshot
+        from webui import task_status as _task_status
+        snapshot = await asyncio.to_thread(get_send_console_snapshot, refs)
+        runnable = await _manual_unsent_runnable_count(refs)
+        if runnable == 0:
+            msg = '当前没有可自动发送的待发送目标（目标已被处理，或账号处于风控/登录暂停）。需要时可在对应目标行手动点「发送」。'
+            if is_ajax:
+                return JSONResponse({"ok": False, "level": "warning", "runnable": 0, "message": msg})
+            flash(request, msg, 'warning')
+            return redirect('/ops/send-console')
+        offset = await asyncio.to_thread(_task_status.report_offset_today)
+        pre_confirmed = (snapshot.get('summary') or {}).get('today_confirmed_targets')
+        pid = await asyncio.to_thread(run_unsent_retry_now, account_refs=refs)
         if pid == TASK_ALREADY_RUNNING:
-            flash(request, "A send task is already running; unsent retry was not started.", "warning")
+            msg = '已有发送任务在运行，待发送任务未启动。请稍后再试。'
+            if is_ajax:
+                return JSONResponse({"ok": False, "running": True, "message": msg})
+            flash(request, msg, 'warning')
         elif pid == -1:
-            flash(request, "Failed to start the unsent-target retry run. Check server logs for details.", "error")
+            msg = '待发送任务启动失败，请查看日志。'
+            if is_ajax:
+                return JSONResponse({"ok": False, "message": msg})
+            flash(request, msg, 'error')
         else:
-            flash(request, f"Started unsent-target retry background task (pid {pid}). Refresh the send console for results.", "info")
+            try:
+                _task_status.record_manual_start(pid, 'unsent', offset, pre_confirmed)
+            except Exception:
+                logger.warning('record manual task tracker failed', exc_info=True)
+            if is_ajax:
+                return JSONResponse({"ok": True, "started": True, "running": True, "pid": pid, "runnable": runnable, "message": f'已启动待发送任务（{runnable} 个目标）'})
+            flash(request, f'已启动待发送任务，当前有 {runnable} 个符合条件的目标。实际结果请看发送明细。', 'info')
         return redirect("/ops/send-console")
 
     @app.post("/ops/proxy/refresh")
@@ -4088,7 +4814,6 @@ def create_app():
     login_save_lock = asyncio.Lock()
     binding_operations = BindingOperations()
     app.state.binding_operations = binding_operations
-    cookie_verification_lock = asyncio.Lock()
 
     def login_profile_continuity_enabled():
         """Enable the account-profile rollout only where desktop supports it."""
@@ -4843,7 +5568,7 @@ def create_app():
 
     @app.post("/login-desktop/clear-state")
     async def login_desktop_clear_state(request: Request):
-        """Drop the shared persistent-profile login state (used after cookie login)."""
+        """Drop the shared persistent-profile login state."""
         maybe_redirect = require_user(request)
         if maybe_redirect:
             return JSONResponse({"redirect": "/login"}, status_code=401)
@@ -4871,240 +5596,6 @@ def create_app():
             logger.warning("Clearing the shared login state failed: %s", exc)
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
 
-    @app.post("/accounts/cookies")
-    async def login_with_cookies(request: Request):
-        """Sign in by pasting an existing Cookie instead of scanning a QR code."""
-        maybe_redirect = require_user(request)
-        if maybe_redirect:
-            return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
-        form = await request.form()
-        if not validate_csrf(request, str(form.get("csrf_token", ""))):
-            return JSONResponse({"ok": False, "error": "Invalid CSRF token"}, status_code=403)
-
-        current = principal(request)
-        raw_cookies = str(form.get("cookie_input", ""))
-        display_name = str(form.get("display_name", "")).strip()
-        relogin_unique_id = str(form.get("relogin_unique_id", "")).strip()
-        relogin_account_ref = str(form.get("relogin_account_ref", "")).strip()
-        relogin_generation = str(form.get("login_generation", "")).strip()
-
-        if relogin_account_ref:
-            _, account, access_error = account_for_request(
-                request, relogin_unique_id, account_ref=relogin_account_ref,
-                login_generation=relogin_generation,
-                require_generation_for_explicit_ref=True,
-                generation_present="login_generation" in form,
-            )
-        elif relogin_unique_id:
-            _, account, access_error = account_for_request(request, relogin_unique_id)
-        else:
-            account = access_error = None
-        if relogin_unique_id or relogin_account_ref:
-            if access_error:
-                return JSONResponse(
-                    {"ok": False, "error": "账号登录已更新，请重新打开页面。" if access_error.status_code == 409 else "无权操作该账号"},
-                    status_code=access_error.status_code,
-                )
-            relogin_account_ref = str(account.get("account_ref", ""))
-            relogin_unique_id = str(account.get("unique_id", ""))
-        # The operator-chosen target (from the form), kept apart from a target a
-        # one-time confirmation would introduce: a confirmation may never switch
-        # the explicit target to another account (issue #41 A5).
-        explicit_relogin_ref = relogin_account_ref
-
-        try:
-            cookies = parse_cookie_input(raw_cookies)
-            require_auth_cookies(cookies)
-        except CookieParseError as exc:
-            category = exc.category
-            return JSONResponse(
-                {
-                    "ok": False,
-                    "error": str(exc),
-                    "category": category,
-                    "categoryLabel": {
-                        "cookie_format_invalid": "导出格式有误",
-                        "cookie_auth_missing": "缺少登录 Cookie",
-                        "cookie_auth_expired": "登录 Cookie 已过期",
-                    }.get(category, "Cookie 输入有误"),
-                    "retryable": False,
-                },
-                status_code=400,
-            )
-
-        # Snapshot the store before the network identity check; the save refuses
-        # to write when the chosen record changed meanwhile (issue #41 A8).
-        expected_records = {
-            str(row.get("account_ref") or ""): account_identity.record_fingerprint(row)
-            for row in get_userData(force_reload=True)
-            if str(row.get("account_ref") or "").strip()
-        }
-
-        if cookie_verification_lock.locked():
-            return JSONResponse({"ok": False, "error": "正在验证另一个账号，请稍后重试。", "category": "verification_busy", "retryable": True}, status_code=429, headers={"Retry-After": "5"})
-        async with cookie_verification_lock:
-            verified, verification_reason, identity, verification_category = await verify_login_result(
-                {"cookies": cookies},
-                relogin_account_ref=relogin_account_ref,
-            )
-        if not verified:
-            # Reject without touching any account: the pasted state was not
-            # usable, or whose account it is could not be confirmed yet.
-            category = verification_category or CATEGORY_LOGIN_REQUIRED
-            logger.warning(
-                "Cookie login rejected for user=%s category=%s reason=%s",
-                current.get("username", ""),
-                category,
-                verification_reason,
-            )
-            return JSONResponse(
-                {
-                    "ok": False,
-                    "error": verification_reason or "Cookie 验证失败",
-                    "category": category,
-                    "categoryLabel": identity_category_label(category),
-                    # A transport, page or identity-endpoint problem is worth
-                    # retrying; a rejected Cookie is not.
-                    "retryable": category != CATEGORY_LOGIN_REQUIRED,
-                },
-                status_code=400,
-            )
-
-        trusted = dict(identity.get("trusted") or {})
-        uid = trusted.get("uid", "")
-        display_id = identity.get("display_id", "")
-        confirmation = None
-        confirm_token = str(form.get("confirm_identity", "")).strip()
-        if confirm_token:
-            record, problem = _take_identity_confirmation(confirm_token, current, "cookies")
-            if not record:
-                return JSONResponse({"ok": False, "error": problem, "category": "identity_confirmation_invalid"}, status_code=409)
-            confirmed_account = account_by_ref(get_userData(force_reload=True), record["account_ref"])
-            if not confirmed_account or not may_claim_account(current, confirmed_account):
-                return JSONResponse({"ok": False, "error": "无权操作该账号"}, status_code=403)
-            if explicit_relogin_ref and explicit_relogin_ref != record["account_ref"]:
-                # The confirmation is for a different account than the one the
-                # operator explicitly chose; never repoint the target silently.
-                return JSONResponse(
-                    {"ok": False, "error": "确认的账号与本次重新登录的账号不一致"},
-                    status_code=409,
-                )
-            relogin_account_ref = record["account_ref"]
-            confirmation = {
-                "account_ref": record["account_ref"],
-                "fingerprint": record["fingerprint"],
-                "uid": record["uid"],
-                "candidate_fingerprint": record.get("candidate_fingerprint", ""),
-                "confirmed_by": current.get("username", ""),
-            }
-
-        auto_matched = False
-        if not relogin_account_ref and uid:
-            saved_accounts = get_userData(force_reload=True)
-            if identity_owned_by_other(saved_accounts, uid, current, display_id):
-                return JSONResponse(
-                    {"ok": False, "error": "这个抖音账号已经绑定给其他用户，不能覆盖"},
-                    status_code=403,
-                )
-            rows, kind = rows_for_identity(saved_accounts, uid, display_id)
-            existing = preferred_row(rows, current)
-            if existing:
-                if not can_access_account(current, existing):
-                    # No other row for this Douyin account is owned, so the user
-                    # who just proved control may claim this one in place.
-                    logger.info(
-                        "Cookie login adopts an unassigned account: platform_uid=%s account_ref=%s user=%s",
-                        uid,
-                        existing.get("account_ref", ""),
-                        current.get("username", ""),
-                    )
-                relogin_account_ref = str(existing.get("account_ref", ""))
-                auto_matched = kind == "legacy"
-
-        legacy_check = None
-        if relogin_account_ref:
-            saved_accounts = get_userData(force_reload=True)
-            target_row = account_by_ref(saved_accounts, relogin_account_ref)
-            if target_row and unique_id_owned_by_other(saved_accounts, target_row.get("unique_id"), current):
-                # Another user's row shares this record's key; the save's dedupe
-                # must never take it (or its ownership) away.
-                return JSONResponse(
-                    {"ok": False, "error": "这个抖音账号已经绑定给其他用户，不能覆盖"},
-                    status_code=403,
-                )
-            if target_row and not confirmation and not account_identity.account_uid(target_row):
-                legacy_check = await asyncio.to_thread(legacy_identity_check, target_row)
-
-        login_result = {
-            "username": identity.get("username", ""),
-            "display_id": display_id,
-            "cookies": cookies,
-            "cookie_source": "pasted",
-            "nickname_from_profile": identity.get("nickname_from_profile") is True,
-        }
-
-        def persist_cookie_login():
-            return save_exported_login_result(
-                login_result,
-                relogin_account_ref=relogin_account_ref,
-                display_name=display_name,
-                is_healthy=True,
-                identity=trusted,
-                legacy_check=legacy_check,
-                confirmation=confirmation,
-                auto_matched=auto_matched,
-                expected_records=expected_records,
-                principal_resolver=lambda: principal(request),
-                expected_principal=current,
-            )
-
-        claim = None
-        if current.get("role") == "user":
-            claim = lambda account: update_web_user(current["username"], append_account_ref=account.get("account_ref", ""))
-        try:
-            account, action = await asyncio.to_thread(
-                commit_login_binding,
-                persist_cookie_login,
-                update_accounts=update_user_data,
-                claim_callback=claim,
-                owner_username=current.get("username", ""),
-            )
-        except BindingCommitError as exc:
-            return JSONResponse({"ok": False, "error": str(exc), "binding_pending": exc.uncertain}, status_code=503)
-        except LoginSavePermissionDenied as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
-        except IDENTITY_SAVE_ERRORS as exc:
-            return _identity_error_response(exc, current, "cookies", display_id=display_id)
-        except RuntimeError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-
-        summary = cookie_summary(cookies)
-        logger.info(
-            "Cookie login saved by user=%s action=%s cookies=%s auth=%s",
-            current.get("username", ""),
-            action,
-            summary["count"],
-            ",".join(summary["auth_names"]),
-        )
-        return JSONResponse(
-            {
-                "ok": True,
-                "action": action,
-                "message": f"Cookie 登录成功，已{'更新' if action == 'updated' else '添加'}账号 {account.get('username', '')}（{account_identity.IDENTITY_STATE_LABELS['verified']}）",
-                "identityState": "verified",
-                "account": {
-                    "account_ref": account.get("account_ref"),
-                    "login_generation": account_identity.account_login_generation(account),
-                    "unique_id": account.get("unique_id"),
-                    "username": account.get("username"),
-                    "platform_uid": account.get(account_identity.FIELD_UID, ""),
-                    "display_id": account.get(account_identity.FIELD_DISPLAY_ID, ""),
-                    "enabled": account.get("enabled", True),
-                    "healthy": True,
-                },
-            }
-        )
-
     async def checked_binding_operation(request, current, operation, *, status_code=200):
         payload = operation.payload()
         result = payload.get("result") or {}
@@ -5125,6 +5616,8 @@ def create_app():
                 return JSONResponse({"ok": False, "error": "账号权限或归属已变化，请到账号页核对。"}, status_code=403)
             if row is account and str(saved.get("login_generation") or "") != str(account.get("login_generation") or ""):
                 return JSONResponse({"ok": False, "error": "这个账号的登录已更新，请到账号页查看最新结果。", "binding_pending": True}, status_code=409)
+        if payload.get("state") == "done" and result.get("ok") and account:
+            remember_setup_login(request, live, account)
         return JSONResponse(payload, status_code=status_code, headers={"Cache-Control": "no-store"})
 
     @app.get("/login-desktop/save/status")
@@ -5459,6 +5952,10 @@ def create_app():
                 return _identity_error_response(exc, current, "login-desktop", display_id=display_id)
             if receipt is not None:
                 receipt.record_saved(account, action)
+            elif request.session.get("setup_run_token"):
+                live = await run_auth_read(principal, request)
+                if live and live.get("session_id") == current.get("session_id"):
+                    remember_setup_login(request, live, account)
             normalized_saved = normalize_unique_id(account.get("unique_id"))
             friend_refresh_state = "queued" if verified is None else "skipped"
             # Without this trail a wrong match is invisible: a duplicate account
@@ -5521,7 +6018,13 @@ def create_app():
     )
     register_registration_routes(app, render_template, flash, login_throttle, secure_cookie)
     register_personal_streak_routes(app, principal=principal, csrf_valid=validate_csrf, render=render_template, flash=flash)
-    register_account_binding_routes(app, principal=principal, read_accounts=lambda **kwargs: get_userData(**kwargs))
+
+    def refreshing_after_login(account):
+        job = friend_refresh_jobs.get(account.get("account_ref")) or {}
+        return job.get("state") == "running" and account_identity.same_login_snapshot(account, job)
+
+    register_account_binding_routes(app, principal=principal, read_accounts=lambda **kwargs: get_userData(**kwargs),
+                                    refreshing=refreshing_after_login)
     return app
 
 

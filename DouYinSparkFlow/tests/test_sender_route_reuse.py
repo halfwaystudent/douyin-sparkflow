@@ -56,6 +56,7 @@ def _page(*, goto, url="about:blank", committed=False):
             callback(SimpleNamespace(url="about:blank"))
         raise goto
     return SimpleNamespace(url=url, goto=AsyncMock(side_effect=fail_after_commit if committed else goto),
+                           add_init_script=AsyncMock(), route=AsyncMock(), unroute=AsyncMock(),
                            close=AsyncMock(), on=Mock(side_effect=on),
                            remove_listener=Mock(side_effect=remove_listener))
 

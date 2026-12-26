@@ -20,7 +20,7 @@ def register_routes(app, *, principal, owner, expire, csrf_valid, call_desktop):
 
     @app.post("/login-desktop/interaction/{operation}")
     async def interaction(request: Request, operation: str):
-        if operation not in {"screen", "action"}:
+        if operation not in {"screen", "action", "status"}:
             return Response(status_code=404)
         if not principal(request):
             return JSONResponse({"error": "请重新登录平台"}, status_code=401)
@@ -49,6 +49,23 @@ def register_routes(app, *, principal, owner, expire, csrf_valid, call_desktop):
         try:
             if not permitted(request, ticket):
                 return JSONResponse({"error": "登录工作区已释放"}, status_code=423)
+            if operation == "status":
+                try:
+                    status, result = await asyncio.to_thread(call_desktop, "/status", timeout=6, max_bytes=65536)
+                except RuntimeError:
+                    return JSONResponse({"error": "暂时无法检查登录状态"}, status_code=503)
+                if not permitted(request, ticket):
+                    return JSONResponse({"error": "登录工作区已释放"}, status_code=423)
+                confirmed = (status == 200 and result.get("running") is True
+                             and result.get("logged_in") is True and result.get("login_state_known") is True
+                             and result.get("login_state") == "logged_in"
+                             and bool(result.get("unique_id") or result.get("username")))
+                response = {"ok": True, "logged_in": confirmed}
+                if (status == 200 and result.get("running") is True and result.get("review_ready") is True
+                        and result.get("logged_in") is False and result.get("login_state_known") is False
+                        and result.get("login_state") == "unknown"):
+                    response["review_ready"] = True
+                return JSONResponse(response, headers={"Cache-Control": "no-store"})
             try:
                 status, result = await asyncio.to_thread(
                     call_desktop, "/interaction", method="POST", payload=payload,
@@ -64,7 +81,9 @@ def register_routes(app, *, principal, owner, expire, csrf_valid, call_desktop):
                 code = status if status in {400, 409, 423, 429, 503} else 503
                 return JSONResponse({"error": str(result.get("error") or "登录窗口暂时不可用")[:240]}, status_code=code)
             if operation == "action":
-                return JSONResponse({"ok": True})
+                state = {key: result[key] for key in ("editable", "verification", "filled")
+                         if isinstance(result.get(key), bool)}
+                return JSONResponse({"ok": True, **state}, headers={"Cache-Control": "no-store"})
             try:
                 frame = base64.b64decode(result.get("image", ""), validate=True)
                 if not frame.startswith(b"\xff\xd8") or len(frame) > 3 * 1024 * 1024:

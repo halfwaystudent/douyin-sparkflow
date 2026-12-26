@@ -203,12 +203,10 @@ class RecoveryCallerTests(unittest.TestCase):
                     self.assertFalse(tasks._mark_browser_target_in_flight(source, 'friend', run_id='blocked'))
                     self.assertEqual(path.read_bytes(), before)
 
-    def test_real_8610_and_binary_8101_can_repeat_after_wait_without_a_daily_cap(self):
+    def test_binary_8101_can_repeat_after_wait_without_a_daily_cap(self):
         from core import automatic_recovery as A, recovery_queue as Q
-        from tests.test_refusal_retry import account as rejected
         from tests.test_refusal_8101_fallback import refused_8101
-        receipts = [rejected()['failure_queue']['friend']['serverReceipt'],
-                    refused_8101()['failure_queue']['friend']['serverReceipt']]
+        receipt = refused_8101()['failure_queue']['friend']['serverReceipt']
         user = self.fresh()
         start = NOW.replace(hour=15)
         with recovery_store([user], start) as (path, clock), \
@@ -223,7 +221,7 @@ class RecoveryCallerTests(unittest.TestCase):
                 self.assertTrue(tasks._mark_browser_target_in_flight(scoped, 'friend', run_id=str(number)))
                 self.assertTrue(tasks._persist_browser_pre_enter_unknown(scoped, 'friend', 'synthetic', now.isoformat()))
                 tasks._persist_browser_send_failure(scoped, 'friend', 'synthetic', 'send_rejected',
-                    'synthetic', (now+timedelta(seconds=1)).astimezone(timezone.utc).isoformat(timespec='seconds'), server_receipt=receipts[number % 2],
+                    'synthetic', (now+timedelta(seconds=1)).astimezone(timezone.utc).isoformat(timespec='seconds'), server_receipt=receipt,
                     override_sent_unverified=True)
                 saved = json.loads(path.read_text())[0]
                 row = Q.target_entry(saved, 'friend', now+timedelta(seconds=1))
@@ -256,15 +254,13 @@ class RecoveryCallerTests(unittest.TestCase):
             row = Q.target_entry(json.loads(path.read_text())[0], 'friend', NOW)
             self.assertEqual(row['kind'], 'unsent')
 
-    def test_global_run_batches_every_due_target_but_not_the_refused(self):
+    def test_global_run_batches_ordinary_targets_before_8101(self):
         from core import automatic_recovery as A, streak_state
-        from tests.test_refusal_retry import account as rejected
+        from tests.test_refusal_8101_fallback import refused_8101 as rejected
         now = NOW.replace(hour=16)
         user = self.fresh()
         user['targets'] = ['friend', 'ordinary', '群聊:7691234567890123401']
-        # The refusal row is scheduled 45-90 minutes out; 10 minutes ago is
-        # still inside the wait, so the reconciliation cannot make it due.
-        refused_at = now-timedelta(minutes=10)
+        refused_at = now-timedelta(minutes=100)
         streak_state.mark_failed(user, 'friend', category='send_rejected', reason='synthetic', retryable=False, now=refused_at)
         user['failure_queue'] = deepcopy(rejected()['failure_queue'])
         user['failure_queue']['friend']['lastAttemptAt'] = refused_at.isoformat()
@@ -278,12 +274,8 @@ class RecoveryCallerTests(unittest.TestCase):
             sender.assert_awaited_once()
             selected = sender.await_args.args[1]
             self.assertEqual(len(selected), 1)
-            # Every due target of the winning account is batched into one pass;
-            # only the refusal that is still inside its random wait is skipped.
-            self.assertEqual(
-                sorted(selected[0]['targets']),
-                sorted(['ordinary', '群聊:7691234567890123401']))
-            self.assertNotIn('friend', selected[0]['targets'])
+            self.assertCountEqual(selected[0]['targets'], user['targets'])
+            self.assertEqual(selected[0]['targets'][-1], 'friend')
             self.assertFalse(sender.await_args.args[0]['multiTask'])
 
     def test_initial_page_failure_closes_before_random_account_cooldown_without_claim(self):

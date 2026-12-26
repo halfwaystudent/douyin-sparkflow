@@ -354,8 +354,9 @@ class PersonalStreakTests(unittest.TestCase):
         self.assertIn('name="end_time"', page.text)
         self.assertIn('name="end_time" value="09:17"', page.text)
         self.assertIn("不会展开", page.text)
-        self.assertIn("填写后只用此处个人内容，不与全局模板混用", page.text)
-        self.assertIn("留空使用“设置 → 消息”中已有的全局默认模板", page.text)
+        self.assertIn("选择自定义则只发送下方文本，不与全局模板混用", page.text)
+        self.assertIn('value="global">使用全局默认模板', page.text)
+        self.assertIn('value="custom" selected', page.text)
 
     def test_only_claimed_user_accounts_are_selected_for_personal_run(self):
         job = self.due()

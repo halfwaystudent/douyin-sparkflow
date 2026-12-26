@@ -138,40 +138,16 @@
   const systemDark = window.matchMedia
     ? window.matchMedia("(prefers-color-scheme: dark)")
     : null;
-
-  const storedTheme = () => {
-    try {
-      const value = localStorage.getItem(storageKey);
-      return value === "light" || value === "dark" ? value : null;
-    } catch {
-      return null;
-    }
-  };
-
   const systemTheme = () => (systemDark && systemDark.matches ? "dark" : "light");
-
-  const applyTheme = (theme) => {
-    root.dataset.theme = theme === "dark" ? "dark" : "light";
+  const applySystem = () => {
+    root.dataset.theme = systemTheme();
+    try { localStorage.removeItem(storageKey); } catch (e) {}
   };
-
-  // The <head> script already applied this before first paint; repeat it here
-  // so pages without that script still end up consistent.
-  applyTheme(storedTheme() || systemTheme());
-  // Until the user picks a theme explicitly, keep following the system.
-  systemDark?.addEventListener?.("change", () => {
-    if (!storedTheme()) applyTheme(systemTheme());
-  });
-  document.querySelectorAll("[data-theme-toggle]").forEach((button) => {
-    button.addEventListener("click", () => {
-      const next = root.dataset.theme === "dark" ? "light" : "dark";
-      applyTheme(next);
-      try {
-        localStorage.setItem(storageKey, next);
-      } catch {
-        // The active page can still switch themes when storage is unavailable.
-      }
-    });
-  });
+  applySystem();
+  if (systemDark) {
+    if (typeof systemDark.addEventListener === "function") systemDark.addEventListener("change", applySystem);
+    else if (typeof systemDark.addListener === "function") systemDark.addListener(applySystem);
+  }
 })();
 
 (() => {
@@ -257,7 +233,12 @@
     dialog.close();
     if (form) {
       window.dispatchEvent(new Event("sparkflow:leave-approved"));
-      HTMLFormElement.prototype.submit.call(form);
+      const ev = new CustomEvent("sparkflow:form-confirmed", {
+        detail: { form },
+        cancelable: true,
+      });
+      window.dispatchEvent(ev);
+      if (!ev.defaultPrevented) HTMLFormElement.prototype.submit.call(form);
     } else if (href) {
       window.dispatchEvent(new Event("sparkflow:leave-approved"));
       window.location.assign(href);
@@ -425,6 +406,8 @@
     const counts = {
       attention: summary.attention,
       pending: summary.pending + summary.unprocessed,
+      manualFailed: summary.manualFailed,
+      manualUnsent: summary.manualUnsent,
       total: summary.total,
     };
     document.querySelectorAll("[data-action-count-source]").forEach((button) => {
@@ -511,7 +494,7 @@
     );
     setText(
       "[data-overview-value='nextTriggerAt']",
-      formatTime(data.schedule?.nextTriggerAt),
+      data.schedule?.unified ? data.schedule.nextTriggerDisplay : formatTime(data.schedule?.nextTriggerAt),
     );
     setText(
       "[data-overview-value='scheduleLabel']",
@@ -522,7 +505,7 @@
       "[data-overview-value='nextTriggerHint']",
       data.schedule?.hasWorkNextTrigger
         ? `仍有 ${remainingForNext} 个待发送目标`
-        : "当前没有待发送目标，下一次触发不会实际发送",
+        : data.schedule?.unified ? "当前没有可排队的目标" : "当前没有待发送目标，下一次触发不会实际发送",
     );
     updateAccounts(data.accounts || []);
     updateActions(summary, Boolean(task.running));
@@ -685,6 +668,82 @@
   });
 })();
 
+// Follow the saved generation only. Replacing the whole card would discard edits.
+document.querySelectorAll("[data-login-card]").forEach((card) => {
+  const {loginCard: ref, generation} = card.dataset;
+  const get = (key) => card.querySelector("[data-" + key + "]");
+  const button = get("retry-login");
+  const badge = get("session-status");
+  const note = (message) => {
+    get("session-note").hidden = !message;
+    get("session-hint").textContent = message || "";
+  };
+  const show = (text, tone) => {
+    badge.textContent = text;
+    badge.className = "pill " + tone;
+  };
+  let version = 0;
+  const follow = async () => {
+    const current = ++version;
+    let failures = 0;
+    const deadline = Date.now() + 3 * 3600 * 1000;
+    for (let round = 0; Date.now() < deadline; round++) {
+      if (round) await new Promise((resolve) => setTimeout(resolve, round < 20 ? 4000 : 15000));
+      if (current !== version || !card.isConnected) return;
+      if (document.hidden) continue;
+      try {
+        const response = await fetch("/accounts/binding-status?account_ref=" + encodeURIComponent(ref), {
+          cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(12000),
+        });
+        if (current !== version) return;
+        if (response.status >= 500) throw new Error();
+        const row = response.ok && !response.redirected && (await response.json()).accounts?.[0];
+        if (current !== version) return;
+        if (!row || row.account_ref !== ref || row.login_generation !== generation) {
+          show("状态已变化", "warning");
+          button.hidden = get("relogin-link").hidden = true;
+          note("登录或权限已变化，请刷新账号页后核对。");
+          return;
+        }
+        const status = row.session;
+        show(status.label, status.tone);
+        badge.hidden = !get("account-enabled").hidden;
+        get("target-alert").hidden = !status.target_issue;
+        get("session-time").textContent = status.when ? status.when + "（" + status.source + "）" : "暂无记录";
+        get("cache-count").textContent = row.friend_count;
+        get("relogin-link").hidden = !status.relogin;
+        button.hidden = !status.retry;
+        button.disabled = false;
+        note(status.hint || (row.refreshing ? "登录已验证，正在刷新好友列表。" : ""));
+        if (row.verification.state !== "verifying" && !row.refreshing) return;
+        failures = 0;
+      } catch {
+        if (current !== version) return;
+        if (++failures >= 3) break;
+      }
+    }
+    note("暂时无法获取最新结果，请稍后刷新账号页核对。无需重复登录。");
+  };
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      const response = await fetch(button.dataset.retryLogin, {
+        method: "POST", credentials: "same-origin", signal: AbortSignal.timeout(15000),
+        body: new URLSearchParams({csrf_token: button.dataset.csrfToken, account_ref: ref, login_generation: generation}),
+      });
+      if (response.status !== 202) throw new Error();
+      show("登录态验证中", "info");
+      note("已提交验证，无需重复登录。");
+      button.hidden = true;
+    } catch {
+      note("未能确认请求结果，正在核对最新状态。");
+    }
+    follow();
+  });
+  card.addEventListener("friend-bindings", follow);
+  if (card.dataset.verifying === "1") follow();
+});
+
 // "Immediate patrol" on the accounts page: start it, then poll until it ends
 // and reload so the server-rendered result is shown.
 (() => {
@@ -740,4 +799,30 @@
       }
     });
   });
+})();
+
+// A click or tap on content that cannot take focus drops focus from a field. Chrome and
+// Firefox already do this; Safari and touch browsers keep the field focused, so its focus
+// ring would otherwise stay on screen until the next reload.
+(() => {
+  const focusable = "input, textarea, select, button, a[href], summary, label, [tabindex], [contenteditable]";
+  document.addEventListener("pointerdown", (event) => {
+    const active = document.activeElement;
+    if (!active || !active.matches("input:not([type=checkbox]):not([type=radio]), textarea, select")) return;
+    if (event.target instanceof Element && event.target.closest(focusable)) return;
+    active.blur();
+  }, true);
+})();
+
+// Focus rings belong to keyboard users. Record the last input in data-focus-mode so the
+// stylesheet can drop :focus-visible rings after a pointer or touch interaction; iOS
+// Safari otherwise paints a ring on script-focused elements that never goes away.
+(() => {
+  const root = document.documentElement;
+  const set = (mode) => { if (root.dataset.focusMode !== mode) root.dataset.focusMode = mode; };
+  document.addEventListener("keydown", (event) => {
+    if (!["Shift", "Control", "Alt", "Meta"].includes(event.key)) set("keyboard");
+  }, true);
+  document.addEventListener("pointerdown", () => set("pointer"), true);
+  set("pointer");
 })();

@@ -70,26 +70,78 @@ def _target_unconfirmed_today(account, target_name):
     )
 
 
+def receipt_only_today(history, now):
+    at = parse_sent_at(history.get("sentAt"), now.tzinfo)
+    return bool(
+        at and streak_state.same_calendar_day(at, now)
+        and history.get("status") != "unconfirmed"
+        and (history.get("status") == "sent_receipt_only"
+             or history.get("confirmationLevel") == "receipt_only")
+    )
+
+
+def has_page_echo(history):
+    return (
+        history.get("confirmationLevel") == "weak"
+        and history.get("confirmationSource") == "browser_visible_count_increased"
+        and history.get("status") != "unconfirmed"
+    )
+
+
+def manual_retry_requires_ack(account, target_name, now=None):
+    """Use the send ledger's day, not the web host's calendar, for duplicate risk."""
+    zone = streak_state._state_schedule_timezone()
+    now = (now or datetime.now(timezone.utc)).astimezone(zone)
+    state = streak_state.target_state(account, target_name, now)
+    if (state.get("status") in streak_state.FAILED_STATES
+            and state.get("lastErrorCategory") == "send_unconfirmed"
+            and streak_state.state_is_from_today(state, now)):
+        return True
+
+    history = streak_state.history_entry(account, target_name, zone)
+    if (state.get("lastEvidenceDetail") == "pre_enter_outcome_unknown_barrier"
+            and streak_state.is_sent_unverified(account, target_name, now)):
+        return True  # An older receipt does not acknowledge the current barrier.
+    if (streak_state.is_send_confirmed(account, target_name, now)
+            or receipt_only_today(history, now)
+            or history_entry_is_strong_confirmed_today(history, now)):
+        return False
+    if streak_state.is_sent_unverified(account, target_name, now):
+        return True
+    sent_at = parse_sent_at(history.get("sentAt"), zone)
+    if sent_at and streak_state.same_calendar_day(sent_at, now):
+        return True
+    failure = streak_state.failure_entry(account, target_name, zone)
+    attempted_at = parse_sent_at(failure.get("lastAttemptAt"), zone)
+    return bool(attempted_at and streak_state.same_calendar_day(attempted_at, now)
+                and failure.get("category") == "send_unconfirmed")
+
+
 def manual_retry_evidence(account, target_name, run_id):
     """Read this attempt's send evidence, never a prior same-day success."""
-    state = streak_state.target_state(account, target_name)
+    now = datetime.now(streak_state._state_schedule_timezone())
+    state = streak_state.target_state(account, target_name, now)
     if not run_id or state.get("runId") != run_id:
         return "unknown", ""
     status = state.get("status")
+    history = streak_state.history_entry(account, target_name, now.tzinfo)
     if status == streak_state.STATE_SEND_CONFIRMED:
-        # The browser stores receipt-only evidence as a confirmed state to
-        # suppress duplicate sends, but it is not a strong page confirmation.
-        history = streak_state.history_entry(account, target_name)
-        if state.get("strategy") == "browser" and (
-            history.get("status") == "sent_receipt_only"
-            or history.get("confirmationLevel") == "receipt_only"
-        ):
+        # Browser receipt-only evidence uses the confirmed internal state to
+        # suppress duplicate sends; the ledger distinguishes its quality.
+        if receipt_only_today(history, now):
             return "receipt_only", ""
         return "confirmed", ""
     if status == streak_state.STATE_SENT_UNVERIFIED:
+        if (state.get("lastEvidenceDetail") != "pre_enter_outcome_unknown_barrier"
+                and parse_sent_at(history.get("sentAt"), now.tzinfo)
+                == parse_sent_at(state.get("sentAt"), now.tzinfo)
+                and has_page_echo(history)):
+            return "page_echo", ""
         return "unconfirmed", ""
     if status in streak_state.FAILED_STATES:
-        return "failed", str(state.get("lastErrorReason") or "")
+        category = state.get("lastErrorCategory")
+        result = {"send_rejected": "rejected", "send_unconfirmed": "unconfirmed"}.get(category, "failed")
+        return result, str(state.get("lastErrorReason") or "")
     return "unknown", ""
 
 
@@ -120,7 +172,7 @@ def mark_target_unconfirmed(
         "sentAt": existing.get("sentAt") or now,
         "status": "unconfirmed",
         "confirmationLevel": existing.get("confirmationLevel") or "legacy",
-        "confirmationSource": existing.get("confirmationSource") or "manual_reset",
+        "confirmationSource": "manual_reset",
         "confirmationDetail": existing.get("confirmationDetail") or "已手动标记为待核验/待补发。",
         "needsVerification": True,
         "resetAt": now,
@@ -140,10 +192,12 @@ def mark_target_unconfirmed(
         "message": message,
         "firstAttemptAt": existing_failure.get("firstAttemptAt") or now,
         "lastAttemptAt": now,
+        "resetAt": now,
+        "resetReason": reason,
         "attemptCount": int(existing_failure.get("attemptCount") or 0) + 1,
         "lastRunMode": "manual_reset",
         "confirmationLevel": history_entry.get("confirmationLevel"),
-        "confirmationSource": history_entry.get("confirmationSource"),
+        "confirmationSource": "manual_reset",
     }
     state = streak_state.mark_unconfirmed(
         account,

@@ -1,0 +1,35 @@
+<section class="card settings-section" id="system">
+      <div class="card-head">
+        <div>
+          <h2><i data-lucide="server-cog"></i>系统</h2>
+          <p>路径、登录工作区接口、网络出口和管理员密码。</p>
+        </div>
+      </div>
+      <form method="post" action="/settings" class="form-stack">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="form-grid">
+          <label class="field"><span>Compose 根目录</span><input type="text" name="compose_root" value="{{ app_settings.compose_root }}"></label>
+          <label class="field"><span>任务日志文件</span><input type="text" name="ops_log_file" value="{{ app_settings.ops_log_file }}"><small>仅允许应用 logs 目录内的 .log 文件。</small></label>
+          <label class="field"><span>代理刷新脚本</span><input type="text" name="proxy_refresh_script" value="{{ app_settings.proxy_refresh_script }}"></label>
+          <label class="field"><span>登录桌面 API</span><input type="text" name="login_desktop_api_url" value="{{ app_settings.login_desktop_api_url }}"></label>
+          <label class="field">
+            <span>抖音网络出口</span>
+            <select name="douyin_network_mode">
+              <option value="direct" {% if app_settings.douyin_network_mode|default("direct") == "direct" %}selected{% endif %}>直连（默认）</option>
+              <option value="mihomo" {% if app_settings.douyin_network_mode == "mihomo" %}selected{% endif %}>Mihomo（高级）</option>
+            </select>
+          </label>
+          <label class="field"><span>Mihomo 代理地址</span><input type="text" name="douyin_proxy_url" value="{{ app_settings.douyin_proxy_url|default("http://proxy:7890") }}" placeholder="http://proxy:7890"><small>仅在选择 Mihomo 时使用。</small></label>
+          <label class="field"><span>Web 控制台端口</span><input type="number" min="1" max="65535" name="ui_port" value="{{ app_settings.ui_port }}"></label>
+        </div>
+        <fieldset>
+          <legend>修改管理员密码（留空表示不修改）</legend>
+          <label class="field"><span>当前密码</span><input type="password" name="current_password" autocomplete="current-password"></label>
+          <div class="form-grid">
+            <label class="field"><span>新密码</span><input type="password" name="new_password" autocomplete="new-password" minlength="10" title="至少 10 位，包含字母、数字、符号中的至少两种"></label>
+            <label class="field"><span>确认新密码</span><input type="password" name="confirm_password" autocomplete="new-password"></label>
+          </div>
+        </fieldset>
+        <div class="form-actions"><button class="button button-primary" type="submit"><i data-lucide="check"></i><span>保存系统设置</span></button></div>
+      </form>
+    </section>

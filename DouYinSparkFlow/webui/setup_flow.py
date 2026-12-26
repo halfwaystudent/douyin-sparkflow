@@ -46,8 +46,12 @@ def setup_state(accounts, preferences, selected_ref=""):
     from core.personal_streak import has_global_message_templates
     from utils.config import get_config
     using_global_messages = bool(not messages and preferences.get("revision"))
-    has_messages = bool(messages) or (using_global_messages and has_global_message_templates(get_config()))
+    global_messages_ready = using_global_messages and has_global_message_templates(get_config())
+    paused_without_template = bool(using_global_messages and not global_messages_ready
+                                   and preferences.get("source") == "account" and not preferences.get("enabled"))
+    has_messages = bool(messages or global_messages_ready or paused_without_template)
     can_finish = bool(ready and has_targets and has_messages)
+    account_enabled = bool(account and account.get("enabled", True))
     if not account:
         reason = "之前选择的账号已移除或权限已变化，请重新选择自己的账号。" if selection_missing else "先添加自己的抖音账号。"
     elif conflict:
@@ -65,9 +69,11 @@ def setup_state(accounts, preferences, selected_ref=""):
     return {
         "setup_account": account, "ready": ready, "has_targets": has_targets,
         "has_messages": has_messages, "using_global_messages": using_global_messages, "can_finish": can_finish,
+        "paused_without_template": paused_without_template,
         "login_pending": pending, "login_verification_state": verification,
         "login_reason": str(check.get("reason") or ""), "setup_blocked_reason": reason,
-        "automatic_enabled": bool(preferences.get("enabled")),
+        "account_enabled": account_enabled,
+        "automatic_enabled": bool(account_enabled and preferences.get("enabled")),
         "target_count": len(targets), "message_count": len(messages),
         "setup_binding_revision": setup_binding_revision(account),
         "suggested_step": 1 if not ready else (2 if not has_targets else (3 if not has_messages else 4)),

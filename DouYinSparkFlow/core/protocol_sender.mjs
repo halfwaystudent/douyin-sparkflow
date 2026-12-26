@@ -510,6 +510,140 @@ function stringifyMaybeLong(value) {
   return String(value);
 }
 
+function parseMaybeJson(value) {
+  if (typeof value !== "string") {
+    return value;
+  }
+  const text = value.trim();
+  if (!text) {
+    return value;
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    return value;
+  }
+}
+
+function numericOrNull(value) {
+  if (value === null || value === undefined || value === "") {
+    return null;
+  }
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+function flameCandidateList(value) {
+  const parsed = parseMaybeJson(value);
+  if (Array.isArray(parsed)) {
+    return parsed.filter((item) => item && typeof item === "object");
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return [];
+  }
+  if (parsed.state !== undefined || parsed.real_days !== undefined || parsed.realDays !== undefined) {
+    return [parsed];
+  }
+  return Object.values(parsed).filter((item) => item && typeof item === "object");
+}
+
+function normalizeFlameInfo(value, source) {
+  const record = parseMaybeJson(value);
+  if (!record || typeof record !== "object") {
+    return null;
+  }
+  const state = numericOrNull(record.state ?? (source === "biz_flame_infos" ? record.biz_state : undefined));
+  const realDays = numericOrNull(
+    record.real_days ?? record.realDays ?? (source === "biz_flame_infos" ? record.days : undefined),
+  );
+  if (state === null && realDays === null) {
+    return null;
+  }
+  return {
+    state: state === null ? null : Math.trunc(state),
+    real_days: realDays === null ? null : Math.max(0, realDays),
+    window_start: numericOrNull(record.start),
+    window_end: numericOrNull(record.end),
+    recover_need_days: numericOrNull(
+      record.recover_need_days ?? record.recovery_need_days ?? record.recoverNeedDays,
+    ),
+    recover_remaining_days: numericOrNull(
+      record.recover_remaining_days ?? record.recovery_remaining_days ?? record.recoverRemainingDays,
+    ),
+    effect_list: Array.isArray(record.effect_list)
+      ? record.effect_list
+      : (Array.isArray(record.effectList) ? record.effectList : []),
+    source,
+  };
+}
+
+function pickWindowCandidate(candidates, nowEpochSeconds) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  for (const candidate of list) {
+    if (!candidate || typeof candidate !== "object") continue;
+    const start = numericOrNull(candidate.start);
+    const end = numericOrNull(candidate.end);
+    if (start !== null && end !== null && nowEpochSeconds >= start && nowEpochSeconds < end) {
+      return candidate;
+    }
+  }
+  return list[0];
+}
+
+export function extractFlameInfo(conversation, nowEpochSeconds = Math.floor(Date.now() / 1000)) {
+  const ext = conversation?.coreInfo?.ext || conversation?.core_info?.ext || {};
+  const raw = parseMaybeJson(ext?.["a:consecutive_chat_data"] ?? ext?.consecutive_chat_data);
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const primary = pickWindowCandidate(flameCandidateList(raw.flame_infos), nowEpochSeconds);
+  const mainFlame = primary ? normalizeFlameInfo(primary, "flame_infos") : null;
+  if (mainFlame) {
+    return mainFlame;
+  }
+  const biz = pickWindowCandidate(flameCandidateList(raw.biz_flame_infos), nowEpochSeconds);
+  const bizFlame = biz ? normalizeFlameInfo(biz, "biz_flame_infos") : null;
+  if (bizFlame && (bizFlame.real_days === null || bizFlame.real_days > 0)) {
+    return bizFlame;
+  }
+  return null;
+}
+
+async function buildFlameOnlyCache(client, selfUserId, seedCache = []) {
+  const nickBySec = new Map();
+  const nickByPeer = new Map();
+  for (const entry of seedCache || []) {
+    if (!entry || typeof entry !== "object") continue;
+    const name = normalizeNickname(entry.nickname || "");
+    if (!name) continue;
+    if (entry.secUid) nickBySec.set(String(entry.secUid), name);
+    if (entry.peerUserId) nickByPeer.set(String(entry.peerUserId), name);
+  }
+  const conversations = await client.getConversationListOnline();
+  const entries = [];
+  for (const conversation of conversations || []) {
+    if (conversation?.type !== 1) continue;
+    const peer = selectPeerParticipant(conversation, selfUserId);
+    if (!peer) continue;
+    const peerUserId = stringifyMaybeLong(peer.user_id);
+    const secUid = peer.sec_uid || "";
+    if (!peerUserId && !secUid) continue;
+    const nickname = (secUid && nickBySec.get(secUid))
+      || (peerUserId && nickByPeer.get(peerUserId))
+      || "";
+    entries.push({
+      nickname,
+      peerUserId: peerUserId || "",
+      secUid: secUid || "",
+      conversationId: conversation.id,
+      conversationShortId: conversation.shortId,
+      flameInfo: extractFlameInfo(conversation),
+      updatedAt: stableNow(),
+    });
+  }
+  return entries;
+}
+
 function selectPeerParticipant(conversation, selfUserId) {
   const participants = conversation?.firstPageParticipant?.participants || [];
   for (const participant of participants) {
@@ -649,6 +783,7 @@ async function buildConversationCache({
       secUid,
       conversationId: conversation.id,
       conversationShortId: conversation.shortId,
+      flameInfo: extractFlameInfo(conversation),
       updatedAt: stableNow(),
     });
 
@@ -702,6 +837,7 @@ export function mergeConversationCache(existingCache, cacheEntries) {
         "peerUserId",
         "conversationId",
         "conversationShortId",
+        "flameInfo",
         "updatedAt",
       ]) {
         const value = String(existing[field] || "").trim();
@@ -953,13 +1089,28 @@ async function main() {
     userId,
   });
 
-  const cacheEntries = await buildConversationCache({
-    client,
-    selfUserId: userId,
-    cookieString,
-    existingCache: account.protocol_targets_cache || [],
-    targetNames: Object.keys(payload.messagesByTarget || {}),
-  });
+  const cacheOnly = Boolean(payload.cacheOnly);
+  const cacheEntries = cacheOnly
+    ? await buildFlameOnlyCache(client, userId, account.protocol_targets_cache || [])
+    : await buildConversationCache({
+        client,
+        selfUserId: userId,
+        cookieString,
+        existingCache: account.protocol_targets_cache || [],
+        targetNames: Object.keys(payload.messagesByTarget || {}),
+      });
+  if (cacheOnly) {
+    const output = JSON.stringify({
+      ok: true,
+      username: account.username || "",
+      userId,
+      cacheOnly: true,
+      protocol_targets_cache: cacheEntries,
+    });
+    try { await client.dispose(); } catch {}
+    process.stdout.write(output + "\n", () => process.exit(0));
+    return;
+  }
   const execution = await sendMessages({
     client,
     cacheEntries,

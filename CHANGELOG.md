@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-26
+
+- Synced verified Hangzhou production changes to `main` (supersedes draft PR #66).
+- Added native Douyin interactive emoji sending (`续火花`, `比心`, `在干嘛`, standalone lines via `[互动表情:名称]`) alongside system emoji and candidate message templates (#70).
+- Fixed special, whitespace-only, and zero-width friend nicknames failing with `no_uid_data` / `friend_not_found`, remark-name handling, and patrol target recognition; cleaned private-use Unicode glyphs in display names (#72).
+- Added per-target inline test sending on the dashboard and account page with in-place progress and result feedback, without full-page navigation.
+- Unified personal send windows to minute precision with same-day validation and simplified the personal schedule editor.
+- Improved cross-midnight flame freshness and read-only flame auto-sync so yesterday's lit flames are not shown as today's, using only the current daily flame window state for lit status and real flame days.
+- Risk controls (8610/8101) now pause the affected account automatically while still allowing explicit manual single-target sends.
+- Added identity/session security checks, unified ledger/telemetry, receipt rechecking, and refined the v3/v4 web console and mobile layout.
+
 ## 2026-10-24
 
 - Added group-chat targets bound to conversation IDs (PR #45): the picker shows `name（full id）`; duplicate names, incomplete scans, missing bindings, or a changed target fail closed instead of sending. Group-list refresh is read-only and patrol now checks group targets by their bound IDs.

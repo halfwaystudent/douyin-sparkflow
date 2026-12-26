@@ -1,50 +1,415 @@
 {% extends "base.html" %}
 {% block nav_key %}personal_streak{% endblock %}
+{% block page_key %}personal_streak{% endblock %}
 {% block title %}我的续火花{% endblock %}
-{% block page_title %}我的续火花{% endblock %}
-{% block page_sub %}<p class="page-sub">设置自己的时间和内容，只用于自己名下的抖音账号。</p>{% endblock %}
+{% block page_title %}{{ selected_account.label if selected_account else '我的续火花' }}{% endblock %}
+{% block crumb_title %}我的发送偏好{% endblock %}
+{% block topbar_actions %}<a class="button button-quiet button-sm" href="/accounts{% if selected_account %}?_anchor=account-{{ selected_account.account_ref|urlencode }}{% endif %}">返回账号</a><a href="/templates" class="button button-quiet button-sm">通用模板</a>{% endblock %}
+{% block page_sub %}<p class="page-sub">每次只设置一个抖音账号，保存不会修改其他账号或全局设置。</p>{% endblock %}
 {% block content %}
-<section class="card form-stack" style="max-width: 680px">
-  <form method="post" action="/preferences/streak" class="form-stack" data-editor-form data-editor-kind="preferences" data-review-url="/preferences/streak" {% if unsaved_input %}data-editor-unsaved="1"{% endif %}>
+<section class="stack sf-preferences">
+  {% if personal_accounts %}
+  {% if not selected_account or not (request.query_params|default({})).get('account_ref') or (request.query_params|default({})).get('library') %}
+  <form method="get" action="/preferences/streak" class="card form-stack" aria-labelledby="personal-account-picker-title">
+    <h2 class="card-title" id="personal-account-picker-title">选择抖音账号</h2>
+    {% if (request.query_params|default({})).get('library') %}<input type="hidden" name="library" value="{{ (request.query_params|default({})).get('library') }}">{% endif %}
+    <label class="field">
+      <span>选择要打开的账号</span>
+      <select name="account_ref" required>
+        {% if not selected_account %}<option value="" selected disabled>请选择一个账号</option>{% endif %}
+        {% for account in personal_accounts %}
+        <option value="{{ account.account_ref }}"{% if selected_account and account.account_ref == selected_account.account_ref %} selected{% endif %}>{{ account.label }}{% if not account.enabled %}（已停用）{% endif %}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <div class="form-actions">
+      <button class="button button-quiet" type="submit">打开账号设置</button>
+    </div>
+  </form>
+  {% endif %}
+  {% else %}
+  <section class="card form-stack" aria-labelledby="personal-no-accounts">
+    <h2 class="card-title" id="personal-no-accounts">还没有抖音账号</h2>
+    <p>先在全屏页登录并保存一个抖音账号，再为它选择好友或群聊作为发送目标。</p>
+    <div class="form-actions">
+      <a class="button button-primary" href="/login-workspace">添加抖音账号</a>
+      <a class="button button-quiet" href="/setup?step=3">查看使用引导</a>
+    </div>
+  </section>
+  {% endif %}
+
+  {% if selected_account %}
+  {% set account_url = '/preferences/streak?' ~ {'account_ref': selected_account.account_ref}|urlencode %}
+  {% set edit_template_mode = preferences.template_mode|default('custom' if preferences.messages else 'global') %}
+  {% set edit_schedule_mode = preferences.schedule_mode|default('custom' if selected_account.source in ['account', 'inherited'] else 'inherit', true) %}
+  {% set edit_send_mode = preferences.send_mode|default('at_start') %}
+  <form id="schedule" method="post" action="/preferences/streak" class="card form-stack" aria-labelledby="personal-plan-title" data-editor-form data-editor-kind="preferences" data-review-url="{{ account_url }}" {% if unsaved_input %}data-editor-unsaved="1"{% endif %}>
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="edit_revision" value="{{ preferences.revision|default('', true) }}">
-    <label class="check"><input type="checkbox" name="enabled" {% if preferences.enabled %}checked{% endif %}><span>每天自动续火花</span></label>
-    <div class="form-grid personal-schedule-grid">
-      <label class="field"><span>每天开始时间</span><input type="time" name="time" value="{{ preferences.time }}" required></label>
-      <div class="field"><label class="field"><span>每天结束时间</span><input type="time" name="end_time" value="{{ preferences.end_time if preferences.end_time != '24:00' else '23:59' }}" required></label><label class="check"><input type="checkbox" name="end_midnight"{% if preferences.end_time == '24:00' %} checked{% endif %}><span>结束于当天午夜（24:00）</span></label><small>可直接选择结束时间，修改后自动取消午夜；勾选午夜时按 24:00 结束。结束必须晚于开始，暂不支持跨日。</small></div>
-      <label class="field"><span>时区</span><input type="text" name="timezone" value="{{ preferences.timezone }}" maxlength="64" required {% if not preferences.revision and not preferences.messages %}data-browser-timezone{% endif %}><small>首次按当前浏览器填写，可自行调整。</small></label>
+    <input type="hidden" name="account_ref" value="{{ selected_account.account_ref }}">
+      <h2 class="card-title" id="personal-plan-title" style="overflow-wrap: anywhere;margin-bottom:0">正在编辑：{{ selected_account.label }}</h2>
+    {% if not selected_account.enabled or not selected_account.has_targets %}
+    <div class="notice-inline warning">
+      <div>
+        {% if not selected_account.enabled %}<p>该账号已停用。请先到账号页启用账号，计划才会执行。</p>{% endif %}
+        {% if not selected_account.has_targets %}<p>还没有发送目标。请先到账号页添加好友或群聊目标。</p>{% endif %}
+        {% set account_anchor = 'account-' ~ selected_account.account_ref|urlencode %}
+        <a href="/accounts?{{ {'_anchor': account_anchor}|urlencode }}">管理此账号</a>
+      </div>
     </div>
-    <label class="field"><span>发送内容（选填）</span><textarea name="messages" rows="4" maxlength="10020" placeholder="留空使用全局默认消息；填写时每行一条">{{ preferences.messages|join('\n') }}</textarea><small>留空使用“设置 → 消息”中已有的全局默认模板，保留消息变体、节日模板和 [API] 等原有规则。填写后只用此处个人内容，不与全局模板混用；每行一条，最多 20 条，每条最多 500 字，有多条时轮换使用；个人内容按字面发送，[API] 不会展开。无论选择哪种内容，均只用于自己名下账号，按本页保存的时间安排发送。</small></label>
-    <p class="muted compact">到开始时间后安排发送，结束时间后不再自动发送；忙碌时只会在结束前排队重试。开启前请先保存自己的账号和发送目标。修改设置会停止旧计划后续的浏览器发送；已提交的请求可能完成。</p>
-    {% if preferences.last_run and preferences.last_run.status == 'unknown' %}
+    {% endif %}
+    <div class="field">
+      <label class="check"><input type="checkbox" name="enabled" {% if preferences.enabled %}checked{% endif %}><span>为此账号每天自动续火花</span></label>
+    </div>
+    {% if unified_schedule %}
+    <input type="hidden" name="schedule_mode" value="custom">
+    {% endif %}
+    <div class="form-grid personal-schedule-grid"{% if unified_schedule %} id="personal-schedule-fields"{% endif %}>
+      <label class="field"><span>开始时间</span><input type="time" name="time" value="{{ preferences.time }}" min="00:00" max="23:58" required></label>
+      <label class="field"><span>结束时间</span><input type="time" name="end_time" value="{{ preferences.end_time if preferences.end_time != '24:00' else '23:59' }}" min="00:01" max="23:59" required></label>
+      <label class="field">
+        <span>时区</span>
+        <input type="text" name="timezone" value="{{ preferences.timezone }}" maxlength="64" autocomplete="off" spellcheck="false" placeholder="Asia/Shanghai" required{% if not unified_schedule %}{% if selected_account.source in ['global', 'unset'] and not preferences.revision and not unsaved_input %} data-browser-timezone{% endif %}{% endif %}>
+      </label>
+      {% if not unified_schedule %}
+      <label class="field">
+        <span>发送方式</span>
+        <select name="send_mode">
+          <option value="at_start"{% if edit_send_mode == 'at_start' %} selected{% endif %}>开始时依次发送</option>
+          <option value="spread"{% if edit_send_mode == 'spread' %} selected{% endif %}>在时段内分散发送</option>
+        </select>
+      </label>
+      {% endif %}
+    </div>
+    <h2 class="card-title sf-section" id="messages"><i data-lucide="message-circle-heart"></i>发送模板 · {{ selected_account.label }}</h2>
+    {% if library %}
+    <div class="sf-copy form-stack">
+      <label class="field">从公共模板库复制
+        <select data-sf-library>
+          <option value="">选择模板</option>
+          {% for item in library %}<option value="{{ item.key }}" data-lines='{{ item.lines|tojson }}' {% if (request.query_params|default({})).get('library') == item.key %}selected{% endif %}>{{ item.name }}</option>{% endfor %}
+        </select>
+      </label>
+      <div class="sf-preview" data-sf-copy-preview hidden></div>
+      <div class="form-actions"><button type="button" class="button button-soft" data-sf-copy disabled>追加到当前账号候选</button></div>
+      <small data-sf-copy-note role="status">复制会切换至自定义模板。核对账号并保存后生效。</small>
+    </div>
+    {% endif %}
+    <label class="field">
+      <span>消息模板来源</span>
+      <select name="template_mode" aria-describedby="personal-template-help">
+        <option value="global"{% if edit_template_mode == 'global' %} selected{% endif %}>使用全局默认模板</option>
+        <option value="custom"{% if edit_template_mode == 'custom' %} selected{% endif %}>使用此账号的自定义模板</option>
+      </select>
+      <small id="personal-template-help">使用全局模板会继承“设置 → 消息”中的变体、节日模板及 [API] 规则{% if unified_schedule %}。消息模板与发送时段分开设置。{% else %}，但仍按本页时间发送。{% endif %}选择自定义则只使用下方的候选，不与全局模板混用。</small>
+    </label>
+    <section class="field" data-personal-custom-messages aria-labelledby="personal-candidates-title">
+      {% set emoji_presets = ['续火花', '比心', '在干嘛'] %}
+      <div>
+        <h3 class="card-title" id="personal-candidates-title">此账号的候选消息</h3>
+        <small id="personal-messages-help">每次只发送一条候选，不会把列表逐条发给同一个人。添加、移除或批量编辑后，点底部「保存」才生效。</small>
+      </div>
+      <div class="field" data-template-preview hidden>
+        <p class="muted compact" data-template-count></p>
+        <ol data-template-list class="personal-template-list" aria-label="当前候选消息"></ol>
+      </div>
+      <div class="form-stack" data-template-builder hidden>
+        <label class="field"><span>添加候选类型</span>
+          <select data-template-kind aria-describedby="personal-template-kind-help">
+            <option value="text">纯文字</option>
+            <option value="text-emoji">文字＋普通表情</option>
+            <option value="interactive">独立互动表情</option>
+          </select>
+        </label>
+        <small id="personal-template-kind-help" data-template-kind-help>输入一条文字，添加到候选列表。</small>
+        <div class="form-stack" data-template-text-fields>
+          <label class="field"><span>候选内容</span><input type="text" data-template-text maxlength="500" autocomplete="off"></label>
+          <div class="form-actions personal-template-choices" data-template-inline-emoji hidden role="group" aria-label="插入普通表情">
+            {% for icon, label in [('😊','微笑'), ('😂','笑哭'), ('👍','点赞'), ('❤️','爱心'), ('🔥','火焰')] %}
+            <button class="button button-quiet" type="button" data-template-inline="{{ icon }}" aria-label="插入{{ label }}">{{ icon }}</button>
+            {% endfor %}
+          </div>
+          <div class="form-actions"><button class="button button-quiet" type="button" data-template-add-text>添加这条候选</button></div>
+        </div>
+        <div class="field" data-personal-emoji-presets hidden>
+          <div class="form-actions personal-template-choices" role="group" aria-label="添加独立互动表情">
+            {% for name in emoji_presets %}
+            <button class="button button-quiet" type="button" data-emoji-preset="{{ name }}">{{ name }}</button>
+            {% endfor %}
+          </div>
+        </div>
+        <small data-personal-emoji-status role="status" aria-atomic="true"></small>
+      </div>
+      <details class="field" data-template-bulk open>
+        <summary>批量编辑原始模板</summary>
+        <label class="field">
+          <span>自定义发送文本或互动表情</span>
+          <textarea name="messages" rows="4" maxlength="10020" aria-describedby="personal-emoji-help" placeholder="每行一个候选">{{ preferences.messages|join('\n') }}</textarea>
+        </label>
+        <small id="personal-emoji-help">每行一条，最多 20 条，每条最多 500 字。自定义模板中的 <code>[API]</code> 按原样发送。独立互动表情可用以下标记，每个独占一行：{% for name in emoji_presets %}<code>[互动表情:{{ name }}]</code>{% if not loop.last %}、{% endif %}{% endfor %}。</small>
+      </details>
+    </section>
+    {% if unified_schedule %}
+    <p class="muted compact">发送时间由系统在时段内安排，本页暂不显示预计发送时间。</p>
+    {% else %}
+    <p class="muted compact">忙碌时只会在结束前排队重试。修改设置会停止此账号旧计划中尚未发起的发送；已提交的请求可能完成。</p>
+    {% endif %}
+    {% if unified_schedule %}
+      {% if preferences.last_run and preferences.last_run.status == 'unknown' %}
+      <p class="flash flash-error"><strong>上次计划结果不确定。</strong> 请到发送明细核对结果，以免重复发送。</p>
+      {% elif preferences.last_run and preferences.last_run.status in ['deferred_pre_send', 'window_closed_pre_send', 'no_dispatchable_targets', 'partial', 'failed'] %}
+      <p class="notice-inline warning"><strong>上次计划未全部完成。</strong> 请到发送明细按目标核对结果。</p>
+      {% endif %}
+    {% elif preferences.last_run and preferences.last_run.status == 'unknown' %}
     <p class="flash flash-error"><strong>上次计划结果不确定。</strong> 请到发送控制台核对是否已经发送；为避免重复发送，系统不会自动重试，本计划会按下一次正常时间继续。</p>
+    {% elif preferences.last_run and preferences.last_run.status == 'deferred_pre_send' %}
+    <p class="notice-inline warning"><strong>上一批在发送前被拦下。</strong> 尚未提交消息。系统会在今日时段内重新检查；若提示登录失效或账号异常，请先到账号页处理。</p>
+    {% elif preferences.last_run and preferences.last_run.status == 'window_closed_pre_send' %}
+    <p class="notice-inline warning"><strong>上一批未发送。</strong> 本次时段内已来不及再次检查，等待下一次日常计划。</p>
+    {% elif preferences.last_run and preferences.last_run.status == 'no_dispatchable_targets' %}
+    <p class="notice-inline"><strong>上一批没有可发送目标。</strong> 已确认、结果待核对、拒收及其他不可发送状态请在发送明细查看。</p>
+    {% elif preferences.last_run and preferences.last_run.status == 'partial' %}
+    <p class="notice-inline warning"><strong>上一批曾尝试发送，但流程提前停止。</strong> 这批不会自动整批重发。请到发送明细按目标核对结果。</p>
     {% elif preferences.last_run and preferences.last_run.status == 'failed' %}
     <p class="flash flash-error"><strong>上次计划未能启动。</strong> {% if preferences.last_run.retry_scheduled %}系统将在约一分钟后重试（第 {{ preferences.last_run.retry_count }} 次）；若仍失败，请检查服务后到发送控制台核对。{% else %}自动重试已到上限；请检查服务并到发送控制台核对，本计划会按下一次正常时间继续。{% endif %}</p>
     {% endif %}
+    {% if not unified_schedule %}
     <p data-editor-next-run {% if not next_personal_run %}hidden{% endif %}>下一次安排：<strong>{{ next_personal_run }}</strong>（{{ preferences.timezone }}）</p>
+    {% endif %}
     <div class="form-actions editor-actions" data-editor-actions>
-      <button class="button button-primary" type="submit" data-editor-save><span data-editor-save-label>保存我的设置</span></button>
+      <button class="button button-primary" type="submit" data-editor-save><span data-editor-save-label>保存此账号的设置</span></button>
       <span class="muted compact" data-editor-state aria-live="polite"></span>
     </div>
     <p class="notice-inline" data-editor-feedback role="status" aria-live="polite" hidden></p>
-    <a class="section-link" href="/preferences/streak" data-editor-review target="_blank" rel="noopener" {% if not edit_conflict %}hidden{% endif %}>在新页核对已保存内容</a>
+    <a class="section-link" href="{{ account_url }}" data-editor-review target="_blank" rel="noopener" {% if not edit_conflict %}hidden{% endif %}>在新页核对此账号已保存的设置</a>
   </form>
-  {% if request.session.get('setup_in_progress') %}<a class="button button-quiet" href="/setup">返回引导，检查下一步</a>{% endif %}
+  {% endif %}
+
+  {% if personal_accounts and request.session.get('setup_in_progress') %}
+  <div class="form-actions"><a class="button button-quiet" href="/setup?step=3{% if setup_account_ref %}&amp;{{ {'account_ref': setup_account_ref}|urlencode }}{% endif %}">返回引导，检查下一步</a></div>
+  {% endif %}
 </section>
 <script>
 (() => {
-  const end = document.querySelector('[name="end_time"]');
-  const midnight = document.querySelector('[name="end_midnight"]');
-  // Midnight is an alternative value, not a reason to disable the picker.
-  // Keep it directly usable on touch devices; only an actual edit switches
-  // away from midnight, so opening and cancelling the picker changes nothing.
-  const customEnd = () => { if (midnight) midnight.checked = false; };
-  end?.addEventListener('input', customEnd);
-  end?.addEventListener('change', customEnd);
+  const startTime = document.querySelector('[name="time"]');
+  const endTime = document.querySelector('[name="end_time"]');
+  if (startTime && endTime && startTime.form && startTime.form === endTime.form) {
+    startTime.min = '00:00';
+    startTime.max = '23:58';
+    endTime.min = '00:01';
+    endTime.max = '23:59';
+    const toMin = (v) => {
+      const m = /^(\d{2}):(\d{2})$/.exec(v || '');
+      return m ? Number(m[1]) * 60 + Number(m[2]) : NaN;
+    };
+    const toHHMM = (mins) => String(Math.floor(mins / 60)).padStart(2, '0') + ':' + String(mins % 60).padStart(2, '0');
+    const syncBounds = () => {
+      const s = toMin(startTime.value);
+      endTime.min = Number.isNaN(s) ? '00:01' : toHHMM(Math.min(1439, s + 1));
+      endTime.setCustomValidity('');
+    };
+    startTime.addEventListener('input', syncBounds);
+    startTime.addEventListener('change', syncBounds);
+    endTime.addEventListener('input', () => endTime.setCustomValidity(''));
+    endTime.addEventListener('change', () => endTime.setCustomValidity(''));
+    syncBounds();
+    startTime.form.addEventListener('submit', (event) => {
+      const s = toMin(startTime.value);
+      const e = toMin(endTime.value);
+      if (Number.isNaN(s) || Number.isNaN(e) || e <= s || e > 1439 || s > 1438) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        endTime.setCustomValidity('结束时间必须晚于开始时间，且不能跨到第二天（最晚 23:59）。');
+        endTime.reportValidity();
+        return;
+      }
+      endTime.setCustomValidity('');
+    });
+  }
   const input = document.querySelector('[data-browser-timezone]');
   if (input) {
-    try { input.value = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch {}
+    try {
+      const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (zone) input.value = zone;
+    } catch {}
   }
+
+  const mode = document.querySelector('[name="template_mode"]');
+  const customField = document.querySelector('[data-personal-custom-messages]');
+  const text = customField?.querySelector('textarea');
+  if (!mode || !customField || !text) return;
+  const builder = customField.querySelector('[data-template-builder]');
+  const kind = builder.querySelector('[data-template-kind]');
+  const kindHelp = builder.querySelector('[data-template-kind-help]');
+  const textFields = builder.querySelector('[data-template-text-fields]');
+  const candidateText = builder.querySelector('[data-template-text]');
+  const ordinaryPicker = builder.querySelector('[data-template-inline-emoji]');
+  const presets = builder.querySelector('[data-personal-emoji-presets]');
+  const emojiStatus = builder.querySelector('[data-personal-emoji-status]');
+  const list = customField.querySelector('[data-template-list]');
+  const count = customField.querySelector('[data-template-count]');
+  const bulk = customField.querySelector('[data-template-bulk]');
+  const editor = text.form;
+  const names = new Map([...presets.querySelectorAll('[data-emoji-preset]')]
+    .map(button => [`[互动表情:${button.dataset.emojiPreset}]`, button.dataset.emojiPreset]));
+  const hasEmoji = message => /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20E3/u.test(message);
+  const byKind = {
+    text: '输入一条文字，例如「早上好」。',
+    'text-emoji': '例如「早上好 😊」。这里是系统 Emoji，和文字一起发送，不是抖音互动表情。',
+    interactive: '每个抖音原生互动表情单独占一条，不会和文字同发。入口不可用时，不改发文字。点击后会尝试核对聊天记录，结果不明时不自动重发。',
+  };
+  const entries = () => text.value.split(/\r?\n/).map((value, index) => ({value: value.trim(), index})).filter(row => row.value);
+  const updateList = () => {
+    const rows = entries();
+    const categories = {text: 0, 'text-emoji': 0, interactive: 0};
+    list.replaceChildren();
+    for (const [order, row] of rows.entries()) {
+      const name = names.get(row.value);
+      const type = name ? 'interactive' : hasEmoji(row.value) ? 'text-emoji' : 'text';
+      const label = {text: '纯文字', 'text-emoji': '文字＋普通表情', interactive: '独立互动表情'}[type];
+      categories[type]++;
+      const item = document.createElement('li');
+      const tag = document.createElement('span'); tag.className = 'pill'; tag.textContent = label;
+      const content = document.createElement('span'); content.style.overflowWrap = 'anywhere'; content.textContent = ` ${name || row.value} `;
+      const remove = document.createElement('button'); remove.className = 'button button-quiet button-sm';
+      remove.type = 'button'; remove.textContent = '移除'; remove.setAttribute('aria-label', `移除第 ${order + 1} 条候选`);
+      remove.addEventListener('click', () => {
+        const raw = text.value.split('\n'); raw.splice(row.index, 1); text.value = raw.join('\n');
+        text.dispatchEvent(new Event('input', {bubbles: true}));
+        const remaining = list.querySelectorAll('button');
+        (remaining[Math.min(order, remaining.length - 1)] || kind).focus();
+        emojiStatus.textContent = '已从待保存的列表移除。';
+      });
+      item.append(tag, content, remove); list.append(item);
+    }
+    count.textContent = rows.length ? `共 ${rows.length} 条：纯文字 ${categories.text} · 文字＋表情 ${categories['text-emoji']} · 互动表情 ${categories.interactive}` : '还没有候选消息。';
+  };
+  const appendCandidate = (value) => {
+    if (mode.value !== 'custom') return false;
+    const rows = entries();
+    if (rows.some(row => row.value === value)) { emojiStatus.textContent = '列表里已经有这条候选。'; return false; }
+    const end = text.value.length;
+    const addition = (end && !text.value.endsWith('\n') ? '\n' : '') + value;
+    if (rows.length >= 20 || end + addition.length > text.maxLength) {
+      emojiStatus.textContent = '模板已达上限，请先删减内容再添加。'; return false;
+    }
+    text.setRangeText(addition, end, end, 'preserve');
+    text.dispatchEvent(new Event('input', {bubbles: true}));
+    return true;
+  };
+  const syncKind = () => {
+    textFields.hidden = kind.value === 'interactive';
+    ordinaryPicker.hidden = kind.value !== 'text-emoji';
+    presets.hidden = kind.value !== 'interactive';
+    kindHelp.textContent = byKind[kind.value];
+    emojiStatus.textContent = '';
+  };
+  kind.addEventListener('change', syncKind);
+  text.addEventListener('input', () => { emojiStatus.textContent = ''; updateList(); });
+  for (const button of ordinaryPicker.querySelectorAll('[data-template-inline]')) {
+    button.addEventListener('click', () => {
+      const start = candidateText.selectionStart;
+      const end = candidateText.selectionEnd;
+      const icon = button.dataset.templateInline;
+      if (candidateText.value.length - (end - start) + icon.length > candidateText.maxLength) return;
+      candidateText.setRangeText(icon, start, end, 'end');
+      candidateText.focus();
+    });
+  }
+  const addText = () => {
+    const value = candidateText.value.trim();
+    if (!value) { emojiStatus.textContent = '先输入候选内容。'; candidateText.focus(); return; }
+    if (value.includes('[互动表情:')) { emojiStatus.textContent = '独立互动表情请切换到对应选项添加。'; return; }
+    if (kind.value === 'text' && hasEmoji(value)) { emojiStatus.textContent = '含表情的内容请选择「文字＋普通表情」。'; return; }
+    if (kind.value === 'text-emoji' && !hasEmoji(value)) { emojiStatus.textContent = '请插入普通表情，或切回「纯文字」。'; return; }
+    if (appendCandidate(value)) { candidateText.value = ''; emojiStatus.textContent = '已添加候选，保存后才生效。'; candidateText.focus(); }
+  };
+  builder.querySelector('[data-template-add-text]').addEventListener('click', addText);
+  candidateText.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); addText(); }
+  });
+  for (const button of presets.querySelectorAll('[data-emoji-preset]')) {
+    button.addEventListener('click', () => {
+      const name = button.dataset.emojiPreset;
+      if (appendCandidate(`[互动表情:${name}]`)) emojiStatus.textContent = `已添加「${name}」，保存后才生效。`;
+    });
+  }
+  // Close the technical editor after enhancement, but immediately open it for
+  // validation errors. This keeps the existing form/no-JS format unchanged.
+  bulk.open = editor?.dataset.editorUnsaved === '1';
+  builder.hidden = false;
+  customField.querySelector('[data-template-preview]').hidden = false;
+  syncKind();
+  const initialRows = entries();
+  if (initialRows.length && initialRows.every(row => names.has(row.value))) kind.value = 'interactive';
+  else if (initialRows.some(row => !names.has(row.value) && hasEmoji(row.value))) kind.value = 'text-emoji';
+  syncKind();
+  let draft = text.value;
+  // Submit an empty messages value for global templates, but keep the draft in this page.
+  const updateTemplate = () => {
+    const custom = mode.value === 'custom';
+    if (!custom) emojiStatus.textContent = '';
+    if (custom && customField.hidden) text.value = draft;
+    if (!custom && !customField.hidden) {
+      draft = text.value;
+      text.value = '';
+    }
+    customField.hidden = !custom;
+    // An empty custom template must reveal the textarea before native validation.
+    text.required = custom && bulk.open;
+    updateList();
+  };
+  bulk.addEventListener('toggle', () => { text.required = mode.value === 'custom' && bulk.open; });
+  const library = document.querySelector('[data-sf-library]');
+  if (library) {
+    const preview = document.querySelector('[data-sf-copy-preview]');
+    const copy = document.querySelector('[data-sf-copy]');
+    const feedback = document.querySelector('[data-sf-copy-note]');
+    const lines = () => JSON.parse(library.selectedOptions[0]?.dataset.lines || '[]');
+    function showCopy() {
+      preview.textContent = lines().join('\n');
+      preview.hidden = copy.disabled = !library.value;
+      feedback.textContent = '复制会切换至自定义模板。核对账号并保存后生效。';
+    }
+    library.addEventListener('change', showCopy);
+    showCopy();
+    copy.addEventListener('click', () => {
+      if (editor?.getAttribute('aria-busy') === 'true') return;
+      const source = mode.value === 'custom' ? text.value : draft;
+      const rows = source.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+      const additions = lines().filter(x => !rows.includes(x));
+      const result = [...rows,...additions].join('\n');
+      if (rows.length + additions.length > 20 || result.length > text.maxLength) {
+        feedback.textContent = '合并后超过候选上限，未追加。请先调整候选列表。';
+        return;
+      }
+      mode.value = 'custom';
+      mode.dispatchEvent(new Event('change', {bubbles:true}));
+      text.value = result;
+      text.dispatchEvent(new Event('input', {bubbles:true}));
+      feedback.textContent = '已追加 ' + additions.length + ' 条，重复候选已跳过。核对后请保存。';
+    });
+  }
+  editor?.addEventListener('submit', (event) => {
+    if (mode.value !== 'custom') return;
+    if (!entries().length) {
+      event.preventDefault(); event.stopImmediatePropagation();
+      emojiStatus.textContent = '先添加至少一条候选，再保存。'; kind.focus(); return;
+    }
+    if (candidateText.value.trim()) {
+      event.preventDefault(); event.stopImmediatePropagation();
+      emojiStatus.textContent = '还有一条编辑中的候选。先添加，或清空输入，再保存。';
+      if (kind.value === 'interactive') {
+        kind.value = hasEmoji(candidateText.value) ? 'text-emoji' : 'text';
+        syncKind();
+        emojiStatus.textContent = '还有一条编辑中的候选。先添加，或清空输入，再保存。';
+      }
+      candidateText.focus();
+    }
+  }, true);
+  mode.addEventListener('input', updateTemplate);
+  mode.addEventListener('change', updateTemplate);
+  updateTemplate();
 })();
 </script>
 {% endblock %}

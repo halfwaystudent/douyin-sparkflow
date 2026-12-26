@@ -1,245 +1,236 @@
-{% extends "base.html" %}
-
+{% extends 'base.html' %}
 {% block nav_key %}dashboard{% endblock %}
 {% block page_key %}dashboard{% endblock %}
-{% block title %}今日{% endblock %}
-
-{% set summary = ops.send_console.summary %}
-{% set total = summary.total_targets or 0 %}
-{% set strong = summary.today_confirmed_targets or 0 %}
-{% set weak = (summary.today_page_echo_targets or 0) + (summary.today_receipt_only_targets or 0) %}
-{% set sent = strong + weak %}
-{# Half-up rounding, so the server-rendered numbers match app.js Math.round(). #}
-{% set strong_pct = ((strong * 100 / total) + 0.5)|round(0, 'floor')|int if total else 0 %}
-{% set sent_pct = ((sent * 100 / total) + 0.5)|round(0, 'floor')|int if total else 0 %}
-{# The weak segment takes the rounding remainder, so the two segments always add
-   up to the displayed total and can never show more than 100%. #}
-{% set weak_pct = sent_pct - strong_pct %}
-{% set remaining = total - sent if total > sent else 0 %}
-{% set attention = summary.today_attention_targets or 0 %}
-{% set pending = (summary.today_pending_targets or 0) + (summary.today_unprocessed_targets or 0) %}
-
-{% block eyebrow %}
-<span>{{ ops.send_console.nowDisplay or "" }}</span>
-<span class="live" data-overview-live-state>实时</span>
+{% block title %}首页{% endblock %}
+{% macro flame_svg(item) %}<svg viewBox="0 0 32 38" aria-hidden="true"><path fill="{{ '#FF6A1A' if item.lit else 'var(--v3-flame-dim)' }}" d="M16 0C18 12 3 12 8 23Q3 21 3 14C-5 31 11 42 23 35Q38 27 27 11Q27 17 24 17Q26 7 16 0"/><path fill="{{ '#FFD34D' if item.lit else 'var(--v3-flame-dim-in)' }}" d="M17 16Q17 22 11 26C3 38 26 41 23 27Q22 21 17 16"/></svg>{% endmacro %}
+{% macro retry_button(item) %}
+  {% if item.canRetry %}
+  <form method="post" action="/accounts/{{ item.uid|urlencode }}/retry-target" class="v3-retry-form"
+    data-retry-ajax="1" data-confirm-title="确认单独补发" data-confirm="{{ item.confirmText }}" data-confirm-accept="确认补发" data-confirm-tone="primary">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="account_ref" value="{{ item.accountRef }}">
+    <input type="hidden" name="login_generation" value="{{ item.generation }}">
+    <input type="hidden" name="target" value="{{ item.target }}">
+    <input type="hidden" name="recipient_stamp" value="{{ item.stamp }}">
+    <input type="hidden" name="send_day" value="{{ item.day }}">
+    <input type="hidden" name="lite_origin" value="home">
+    <button type="submit" class="v3-row-send-btn">发送</button>
+  </form>
+  {% else %}
+  <button type="button" class="v3-row-send-btn" disabled title="{{ item.label }}">发送</button>
+  {% endif %}
+{% endmacro %}
+{% macro detail_panel(item) %}
+<div class="v3-d-head">
+  <span class="v3-d-flame {{ 'lit' if item.lit }}">{{ flame_svg(item) }}</span>
+  <div class="v3-d-head-copy">
+    <h3>{{ item.target|display_name }}</h3>
+    <p>{{ item.accountName }}（尾号 {{ item.uidTail }}）</p>
+  </div>
+  <span class="v3-d-pill {{ 'ok' if item.flameState == 1 else ('warn' if item.flameState == 3 else '') }}">
+    {% if item.flameState == 1 %}火花已亮{% elif item.flameState == 2 %}等对方回{% elif item.flameState == 3 %}恢复窗口{% elif item.flameStale %}待同步今日状态{% else %}未同步火苗{% endif %}
+  </span>
+</div>
+<div class="v3-kv-box">
+  <div class="v3-kv-row"><span>火花状态</span><b>{% if item.flameDays is not none %}{{ item.flameDays }} 天 · {% endif %}{{ item.sub }}</b></div>
+  <div class="v3-kv-row"><span>发送状态</span><b class="v3-send-state {{ item.sendCls }}">{{ item.sendLabel }}</b></div>
+  <div class="v3-kv-row"><span>今日发送内容</span><span class="v3-kv-val v3-sent-msg {{ 'is-empty' if not item.sentMessage else '' }}">{{ item.sentMessage or '—' }}</span></div>
+  <div class="v3-kv-row"><span>原因 / 说明</span><span class="v3-kv-val">{{ item.reasonFull }}</span></div>
+  <div class="v3-kv-row"><span>今日记录</span><span>{{ item.techLabel }}{% if item.time %} · {{ item.time }}{% endif %}</span></div>
+</div>
+<div class="v3-d-actions">
+  {% if item.canRetry %}
+  <form method="post" action="/accounts/{{ item.uid|urlencode }}/retry-target"
+    data-retry-ajax="1" data-confirm-title="确认单独补发" data-confirm="{{ item.confirmText }}" data-confirm-accept="确认补发" data-confirm-tone="primary">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="account_ref" value="{{ item.accountRef }}">
+    <input type="hidden" name="login_generation" value="{{ item.generation }}">
+    <input type="hidden" name="target" value="{{ item.target }}">
+    <input type="hidden" name="recipient_stamp" value="{{ item.stamp }}">
+    <input type="hidden" name="send_day" value="{{ item.day }}">
+    <input type="hidden" name="lite_origin" value="home">
+    <button class="v3-btn-primary-block" type="submit">现在发送一次</button>
+  </form>
+  {% endif %}
+  <a class="v3-btn-plain-block" href="/today?{{ {'ref': item.accountRef, 'from': 'home'}|urlencode }}">查看完整发送记录</a>
+</div>
+<details class="v3-d-note">
+  <summary>状态说明</summary>
+  <p>火苗只在平台当前日窗口为「今日已亮（state=1）」时点亮，跨零点后昨日缓存自动失效；灰显表示今日待互动、等对方回或状态待同步。发送状态只表示本账号本次是否发出。</p>
+</details>
+{% endmacro %}
+{% block crumb_title %}首页{% endblock %}
+{% block page_header %}
+  {% set tv = today_view if today_view is defined else none %}
+  <header class="page-head v3-today-head">
+    <div class="page-head-copy">
+      <h1 class="page-title">首页</h1>
+      <p class="page-sub">{% if tv %}{{ tv.windowText }} 发送窗口 · {{ tv.intervalText }}自动检查{% else %}今日发送概况{% endif %}</p>
+    </div>
+    <div class="actions">
+      <form method="post" action="/flame-sync" class="v3-inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="next" value="/?flame_sync=1">
+        <button class="button button-quiet" type="submit"><i data-lucide="refresh-cw"></i><span>同步火花</span></button>
+      </form>
+      {% if is_admin|default(false) %}<a class="button button-quiet" href="/ops/send-console">发送明细</a>{% endif %}
+    </div>
+  </header>
 {% endblock %}
-
-{% block page_title %}<span data-overview-headline>{% if not total %}还没有发送目标{% elif remaining %}今天还有 {{ remaining }} 个目标未确认发送{% elif weak %}今日发送记录待核验{% else %}今日目标均已确认发送{% endif %}</span>{% endblock %}
-
-{% block topbar_actions %}
-<form
-  method="post"
-  action="/ops/run-failed"
-  data-confirm-title="补发异常目标"
-  data-confirm="将检查可重试的异常目标；显示数量包含待核验和受阻对象，不等于实际发送数。结果不明的目标不会自动重发。确认继续吗？"
-  data-confirm-accept="开始补发"
-  data-confirm-tone="primary"
->
-  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <button
-    class="button button-quiet"
-    type="submit"
-    data-action-count-source="attention"
-    {% if ops.task_lock.running or attention == 0 %}disabled{% endif %}
-  >
-    <i data-lucide="rotate-ccw"></i><span>补发异常</span><b class="count-badge" data-action-count>{{ attention }}</b>
-  </button>
-</form>
-<form
-  method="post"
-  action="/ops/run-now"
-  data-confirm-title="全部重发"
-  data-confirm="这会向 {{ total }} 个目标再次发送消息，包括今天已经强确认成功的目标。确认继续吗？"
-  data-confirm-accept="确认全部重发"
->
-  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <button
-    class="button button-primary"
-    type="submit"
-    data-disable-while-running
-    data-action-count-source="total"
-    {% if ops.task_lock.running or total == 0 %}disabled{% endif %}
-  >
-    <i data-lucide="send"></i><span>全部重发</span>
-  </button>
-</form>
-{% endblock %}
-
 {% block content %}
-{% if not accounts %}<p class="callout"><span>第一次使用？跟着引导完成账号和发送设置。</span><a class="button button-primary" href="/setup?restart=1">开始设置</a></p>{% endif %}
-<div data-overview-root>
-  <div class="status-row">
-    <div
-      class="status-banner {% if ops.task_lock.running %}warning{% elif ops.task_lock.stale %}info{% else %}success{% endif %}"
-      data-task-banner
-    >
-      <strong>
-        <i data-lucide="{% if ops.task_lock.running %}loader-circle{% else %}info{% endif %}"></i>
-        <span data-task-text>
-          {% if ops.task_lock.running %}
-          发送任务运行中，已运行约 {{ ops.task_lock.ageSeconds }} 秒
-          {% elif ops.task_lock.stale %}
-          检测到过期任务锁，下次启动任务时会自动清理
-          {% else %}
-          当前没有发送任务运行
-          {% endif %}
-        </span>
-      </strong>
-    </div>
-    <button class="button button-quiet button-sm refresh-notice" type="button" data-refresh-notice data-refresh-page>
-      <i data-lucide="refresh-cw"></i><span>已结束，刷新</span>
-    </button>
-  </div>
-
-  <section class="hero" aria-label="今日发送进度">
-    <div
-      class="progress-badge"
-      style="--strong-pct: {{ strong_pct }}%; --weak-pct: {{ weak_pct }}%"
-      data-overview-badge
-    >
-      <div>
-        <strong data-overview-value="progressPercent">{{ sent_pct }}%</strong>
-        <small>已发送</small>
+{% set tv = today_view if today_view is defined else none %}
+<div class="v3-today" data-lite-live>
+  {% if tv %}
+  <section class="v3-hero-card">
+    <div class="v3-hero-top">
+      <div class="v3-hero-left">
+        <div class="v3-kicker"><i data-lucide="flame" aria-hidden="true"></i>今日进度</div>
+        <h2 data-head>{% if not tv.summaryTotal %}{{ '选择要续火花的好友' if accounts else '添加你的第一个账号' }}{% elif tv.done == tv.summaryTotal %}今天的火花都续上了{% elif tv.attention %}有 {{ tv.attention }} 个目标需要处理{% else %}今天还有 {{ tv.summaryTotal - tv.done }} 个目标未续{% endif %}</h2>
+        {% if tv.summaryTotal %}
+        <div class="v3-score num"><b data-score>{{ tv.done }} / {{ tv.summaryTotal }}</b> 个目标已确认</div>
+        {% endif %}
+      </div>
+      <div class="v3-hero-cta">
+        {% set can_bulk = not ops.task_lock.running and tv.pendingActionable > 0 %}
+        <form method="post" action="/ops/run-unsent" data-manual-run="1"
+          data-confirm-title="补发今日待发送目标"
+          data-confirm="直接发送尚未提交的待发送目标，不用等随机排程。不会混入拒收、待核对或已发目标。"
+          data-confirm-accept="开始补发" data-confirm-tone="primary">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="v3-btn-primary" {% if not can_bulk %}disabled{% endif %}>发送待发送{% if tv.pendingActionable %}（{{ tv.pendingActionable }}）{% endif %}</button>
+        </form>
+        <span class="v3-next-note" id="v3-bulk-note">{% if ops.task_lock.running %}后台正在发送，完成后会自动提示{% elif not can_bulk and tv.summaryTotal %}暂无可自动发送目标 · 可手动单发{% endif %}</span>
       </div>
     </div>
-    <div>
-      <div class="hero-label"><i data-lucide="flame"></i>今天已续上</div>
-      <div class="hero-count"><span data-overview-value="progress">{{ sent }}/{{ total }}</span><small>个火花</small></div>
-      <div class="legend">
-        <span><i class="swatch swatch-strong"></i>强确认 <b data-overview-value="confirmed">{{ strong }}</b></span>
-        <span><i class="swatch swatch-weak"></i>弱证据（仅回显/仅回执） <b data-overview-value="weakSent">{{ weak }}</b></span>
-        <span><i class="swatch swatch-track"></i>待发送 <b data-overview-value="pending">{{ pending }}</b></span>
-      </div>
-      <div class="facts">
-        <div class="fact">
-          <small>下一轮</small>
-          <strong data-overview-value="nextTriggerAt">{{ ops.schedule.nextTriggerDisplay or "-" }}</strong>
-          <em data-overview-value="nextTriggerHint"></em>
-        </div>
-        <div class="fact">
-          <small>发送安排</small>
-          <strong data-overview-value="scheduleLabel">{{ ops.schedule.label or "-" }}</strong>
-          <em>{{ summary.enabled_accounts }} 个启用账号</em>
-        </div>
-        <div class="fact">
-          <small>最近强确认</small>
-          <strong data-overview-value="lastConfirmedAt">{{ summary.last_confirmed_display or "-" }}</strong>
-          <em>服务端或协议回执</em>
-        </div>
+    {% if tv.summaryTotal %}
+    <div class="lite-progress v3-progress" role="progressbar" aria-valuenow="{{ tv.done }}" aria-valuemin="0" aria-valuemax="{{ tv.summaryTotal }}"><div style="width: {{ ((tv.done * 100 / tv.summaryTotal)|round(1)) }}%"></div></div>
+    {% endif %}
+    {% if tv.windowEnabled %}
+    <div class="v3-window">
+      <div class="v3-window-meta"><span>发送窗口 <b class="num">{{ tv.windowText }}</b></span><span>{{ tv.intervalText }} · 当前 {{ tv.nowLabel }}</span></div>
+      <div class="v3-rail" aria-hidden="true">
+        <div class="v3-rail-bg"></div>
+        <div class="v3-rail-fill" style="width: {{ tv.nowPct }}%"></div>
+        <div class="v3-rail-now" style="left: {{ tv.nowPct }}%">{% if tv.nowPct > 3 and tv.nowPct < 97 %}<span>{{ tv.nowLabel }}</span>{% endif %}<i></i></div>
+        {% for tick in tv.ticks %}<span class="v3-tick {{ 'start' if loop.first else ('end' if loop.last else '') }}" style="left: {{ tick.pct }}%">{{ tick.label }}</span>{% endfor %}
       </div>
     </div>
+    {% endif %}
   </section>
-
-  <div class="callout" style="margin-top: 18px" data-attention-callout {% if not attention %}hidden{% endif %}>
-    <i data-lucide="triangle-alert"></i>
-    <p><b><span data-overview-value="attention">{{ attention }}</span> 个目标需要处理</b> · 待核验、发送失败或受账号异常影响，可以在发送明细里逐个重试。</p>
-    <a href="/ops/send-console">去处理<i data-lucide="chevron-right"></i></a>
-  </div>
-
-  <div class="section-head">
-    <div>
-      <h2>账号</h2>
-      <p>需要处理的账号排在前面，点一下查看目标明细。</p>
-    </div>
-    <a class="section-link" href="/ops/send-console">全部明细<i data-lucide="arrow-right"></i></a>
-  </div>
-  <div class="list">
-    {% for row in ops.send_console.accounts %}
-    {% set row_total = row.total_targets or 0 %}
-    {% set row_strong = row.confirmed_targets|length %}
-    {% set row_weak = (row.page_echo_count or 0) + (row.receipt_only_count or 0) %}
-    {% set row_sent = row_strong + row_weak %}
-    {% set row_strong_pct = ((row_strong * 100 / row_total) + 0.5)|round(0, 'floor')|int if row_total else 0 %}
-    {% set row_sent_pct = ((row_sent * 100 / row_total) + 0.5)|round(0, 'floor')|int if row_total else 0 %}
-    {% set row_weak_pct = row_sent_pct - row_strong_pct %}
-    <a
-      class="account-row"
-      href="/ops/send-console#account-{{ row.unique_id }}"
-      data-account-overview="{{ row.unique_id }}"
-      data-account-state="{{ row.state }}"
-    >
-      <span class="account-ident">
-        <span class="account-avatar">{{ (row.username or "A")[:1] }}</span>
-        <span class="account-name">
-          <strong>{{ row.username }}</strong>
-          <small>
-            {% if row.login_verification_state == "verifying" %}登录态验证中 ·
-            {% elif row.login_verification_state == "unverified" %}登录态未能验证 ·
-            {% endif %}
-            {% if row.identity_state == "conflict" %}{{ row.identity_label }}：请用原账号重新扫码 ·
-            {% elif row.identity_state == "unverified" %}{{ row.identity_label }} ·
-            {% endif %}
-            {% if row.state == "paused" %}账号已暂停
-            {% elif row.state == "attention" %}有目标需要处理
-            {% elif row.state == "warning" %}存在数据警告
-            {% elif row.state == "pending" %}等待发送
-            {% else %}今日状态正常{% endif %}
-          </small>
-        </span>
-      </span>
-      <span class="progress-line">
-        <span class="progress-track">
-          <i class="progress-strong" style="width:{{ row_strong_pct }}%" data-account-progress></i>
-          <i class="progress-echo" style="width:{{ row_weak_pct }}%" data-account-progress-echo></i>
-        </span>
-        <span class="progress-text" data-account-progress-text>已发送 {{ row_sent }}/{{ row_total }} · 强确认 {{ row_strong }}</span>
-      </span>
-      <span class="row-stats">
-        <span class="pill danger" {% if not row.attention_count %}hidden{% endif %}>需处理 <b data-account-attention>{{ row.attention_count }}</b></span>
-        <span class="pill" {% if not row.pending_count %}hidden{% endif %}>待发送 <b data-account-pending>{{ row.pending_count }}</b></span>
-        <span class="pill success">强确认 <b data-account-confirmed>{{ row_strong }}</b></span>
-      </span>
-      <i class="row-chevron" data-lucide="chevron-right"></i>
+  <div class="v3-sec-head"><h2>今日账号</h2><small data-fresh>{{ tv.enabledCount }} 个启用账号</small></div>
+  <div class="v3-acct-grid">
+    {% for c in tv.accountCards %}
+    <a class="v3-acct-mini" data-ref="{{ c.ref }}" data-total="{{ c.total }}" href="/accounts#account-{{ c.ref|urlencode }}">
+      <span class="v3-avatar">{{ (c.username or '抖')[:1] }}</span>
+      <span class="v3-acct-copy"><b>{{ c.username }}</b><small><span data-desc>{{ '已暂停' if c.state == 'paused' else ('需处理' if c.attention else '今日记录') }}</span></small></span>
+      <span data-result class="v3-acct-count {{ 'lite-good' if c.total and c.confirmed == c.total else '' }}">{{ '已完成 ' if c.total and c.confirmed == c.total else '已确认 ' }}{{ c.confirmed }}/{{ c.total }}</span>
     </a>
     {% else %}
-    <div class="empty-state">还没有启用的账号。去「登录」页扫码添加第一个抖音账号吧。</div>
+    <div class="v3-empty-card">暂无启用账号。<a href="/accounts">去账号页查看</a></div>
     {% endfor %}
   </div>
-
-  {% set window_state = schedule_window_state() %}
-  {% set now_text = ops.send_console.nowDisplay or "" %}
-  {# nowDisplay ends with "HH:MM" whether or not it carries the year #}
-  {% set now_hour = now_text[-5:-3]|int if now_text[-3:-2] == ":" else -1 %}
-  {% set service_rows = (ops.containers or [])|selectattr("Names", "in", ["douyin-web", "douyin-scheduler", "login-desktop", "mihomo"])|list %}
-  <div class="grid-2" style="margin-top: 16px">
-    <div class="card">
-      <h3 class="card-title"><i data-lucide="clock-3"></i>发送安排</h3>
-      {% if ops.schedule.personal %}
-      <p>{{ ops.schedule.label }}{% if not ops.schedule.enabled %} · 自动发送已暂停{% endif %}</p>
-      <a class="button button-quiet" href="/preferences/streak">修改我的时间和内容</a>
-      {% elif window_state.enabled %}
-      <p>{{ "%02d"|format(window_state.startHour) }}:00 – {{ "%02d"|format(window_state.endHour) }}:00 之间按计划分批发送，窗口结束后兜底补发未成功的目标。</p>
-      <div class="timeline" aria-hidden="true">
-        {% for hour in range(window_state.startHour, window_state.endHour) %}
-        <span class="{% if hour < now_hour %}done{% elif hour == now_hour %}now{% endif %}" title="{{ '%02d'|format(hour) }}:00"></span>
+  <div id="v3-flame-auto-note" role="status" style="margin:0 0 10px;font-size:12.5px;color:var(--v3-label-2);" {% if not tv.flameAutoSync %}hidden{% endif %}>正在后台同步今日火花状态，完成后自动更新本页…</div>
+  <div class="v3-today-grid">
+    <div class="v3-target-groups">
+      {% for g in tv.groups %}
+      <div class="v3-sec-head"><h2>{{ g.name }}</h2><span>已确认 {{ g.count }}/{{ g.total }}</span></div>
+      <div class="v3-list">
+        {% for item in g.targetRows %}
+        <div class="v3-target-row {{ 'is-active' if item.itemKey == tv.firstKey }}" role="button" tabindex="0" data-item-id="{{ item.itemKey }}" aria-label="查看 {{ item.target|display_name }} 的发送状态">
+          <span class="v3-flame-cell {{ 'lit' if item.flameState == 1 else ('recover' if item.flameState == 3 else '') }}" title="{% if item.flameState == 1 %}火花已亮{% elif item.flameState == 2 %}火花待互动{% elif item.flameState == 3 %}断火恢复窗口{% else %}暂无火花状态{% endif %}">
+            {{ flame_svg(item) }}
+            <span class="v3-flame-days"><b>{{ item.flameDays if item.flameDays is not none else '—' }}</b>{% if item.flameDays is not none %}<small>天</small>{% endif %}</span>
+          </span>
+          <span class="v3-row-copy"><b>{{ item.target|display_name }}</b><small>{{ item.sub }}</small></span>
+          <span class="v3-row-end">
+            <span class="v3-send-state {{ item.sendCls }}">{{ item.sendLabel }}</span>
+            {{ retry_button(item) }}
+          </span>
+        </div>
+        {% else %}
+        <div class="v3-empty-row">该账号尚未选择目标好友。<a href="/accounts">去勾选目标</a></div>
         {% endfor %}
       </div>
-      <div class="timeline-labels">
-        <span>{{ "%02d"|format(window_state.startHour) }}:00</span>
-        <span>{{ "%02d"|format(window_state.endHour) }}:00</span>
+      {% else %}
+      <div class="v3-empty-card" style="margin-top:16px">还没有账号，<a href="/login-workspace#start">添加第一个账号</a> 或 <a href="/setup?restart=1">开始引导</a>。</div>
+      {% endfor %}
+    </div>
+    <aside class="v3-detail-col" aria-label="目标详情">
+      <div class="v3-detail-card" id="v3-detail-desktop">
+        {% for g in tv.groups %}{% for item in g.targetRows %}
+        <div data-detail-panel="{{ item.itemKey }}" {% if item.itemKey != tv.firstKey %}hidden{% endif %}>{{ detail_panel(item) }}</div>
+        {% endfor %}{% endfor %}
       </div>
-      {% else %}
-      <p>当前是固定时间发送：{{ ops.schedule.label or "未配置" }}。</p>
-      {% endif %}
-      {% if not ops.schedule.personal %}<a class="button button-quiet" href="/preferences/streak">设置我的续火花</a>{% endif %}
-    </div>
-    <div class="card" {% if is_admin %}data-host-status{% endif %}>
-      {% if is_admin %}
-      <h3 class="card-title"><i data-lucide="activity"></i>服务状态</h3>
-      <p class="muted compact" data-host-status-message>正在检查服务状态，其他操作可以继续。</p>
-      <ul class="status-list" data-host-status-list {% if not service_rows %}hidden{% endif %}>
-        {% set service_names = {"douyin-web": "控制台", "douyin-scheduler": "定时调度", "login-desktop": "登录工作区", "mihomo": "备用代理"} %}
-        {% for item in service_rows %}
-        <li><span class="dot {% if item.State == 'running' %}ok{% elif item.State not in ['not_deployed', 'unavailable'] %}bad{% endif %}"></span>{{ service_names[item.Names] }}<span class="muted compact">{{ item.Status }}</span></li>
-        {% endfor %}
-      </ul>
-      <button class="button button-quiet button-sm" type="button" data-host-status-retry hidden>重新检查</button>
-      {% else %}
-      <h3 class="card-title"><i data-lucide="sparkles"></i>小提示</h3>
-      <p>弱证据（仅回显/仅回执）表示消息大概率发出了，但没有拿到服务端的强确认；不放心可以在发送明细里标记为待核验，系统会再发一次。</p>
-      {% endif %}
-    </div>
+    </aside>
   </div>
+  <dialog class="v3-sheet-dialog" id="v3-sheet-dialog" aria-label="目标详情">
+    <div class="v3-sheet-grabber" aria-hidden="true"></div>
+    {% for g in tv.groups %}{% for item in g.targetRows %}
+    <div data-mobile-panel="{{ item.itemKey }}" {% if item.itemKey != tv.firstKey %}hidden{% endif %}>{{ detail_panel(item) }}</div>
+    {% endfor %}{% endfor %}
+    <form method="dialog" class="v3-sheet-close-form"><button type="submit" class="v3-btn-plain-block">关闭</button></form>
+  </dialog>
+  {% else %}
+  {% set summary = ops.send_console.summary if ops is defined and ops.send_console is defined else {} %}
+  {% set total = summary.total_targets|default(0) %}
+  {% set done = summary.today_confirmed_targets|default(0) %}
+  <section class="v3-hero-card">
+    <div class="v3-kicker">今日进度</div>
+    <h2 data-head>今日发送概览</h2>
+    <div class="v3-score num"><b data-score>{{ done }} / {{ total }}</b> 个目标已确认</div>
+    <div class="lite-progress v3-progress"><div style="width: {{ ((done * 100 / total)|round(1)) if total else 0 }}%"></div></div>
+  </section>
+  <div class="v3-sec-head"><h2>今日账号</h2><small data-fresh>{{ ops.send_console.accounts|length if ops is defined and ops.send_console is defined else 0 }} 个启用账号</small></div>
+  <div class="v3-list">
+    {% for row in ops.send_console.accounts if ops is defined and ops.send_console is defined %}
+    <a class="v3-acct-mini" data-ref="{{ row.account_ref|default('') }}" data-total="{{ row.total_targets|default(0) }}" href="/today" style="border-radius:0">
+      <span class="v3-avatar">{{ (row.username|default('抖'))[:1] }}</span>
+      <span class="v3-acct-copy"><b>{{ row.username|default('未命名账号') }}</b><small data-desc>今日记录</small></span>
+      <span data-result class="v3-acct-count">已确认 {{ row.confirmed_targets|default([])|length }}/{{ row.total_targets|default(0) }}</span>
+    </a>
+    {% endfor %}
+  </div>
+  {% endif %}
 </div>
 {% endblock %}
-{% block scripts %}{% if is_admin %}<script defer src="{{ asset_url('host-status.js') }}"></script>{% endif %}{% endblock %}
+{% block scripts %}
+<script defer src="{{ asset_url('retry-ajax.js') }}"></script>
+<script>
+  (function () {
+    var manualMode = new URLSearchParams(window.location.search).get('flame_sync') === '1';
+    var autoMode = {{ 'true' if (today_view is defined and today_view and today_view.flameAutoSync) else 'false' }};
+    if (!manualMode && !autoMode) return;
+    var note = document.getElementById('v3-flame-auto-note');
+    var started = Date.now();
+    var sawRunning = false;
+    var timer = window.setInterval(function () {
+      fetch('/api/flame-sync-status', { credentials: 'same-origin', cache: 'no-store' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+          if (!data) return;
+          if (data.running) sawRunning = true;
+          var finished = data.running === false && (sawRunning || Date.now() - started > 3000);
+          if (finished || Date.now() - started > 180000) {
+            window.clearInterval(timer);
+            if (manualMode) {
+              window.location.replace('/');
+              return;
+            }
+            if (finished) {
+              fetch('/api/flame-rows', { credentials: 'same-origin', cache: 'no-store' })
+                .then(function (r) { return r.ok ? r.json() : null; })
+                .then(function (res) {
+                  if (res && res.ok && res.rows && window.sparkflowApplyFlameMap) window.sparkflowApplyFlameMap(res.rows);
+                  if (note) note.hidden = true;
+                })
+                .catch(function () { if (note) note.hidden = true; });
+            } else if (note) {
+              note.textContent = '火花同步超时，可点右上角「同步火花」重试。';
+            }
+          }
+        })
+        .catch(function () {});
+    }, 3000);
+  })();
+</script>
+{% endblock %}

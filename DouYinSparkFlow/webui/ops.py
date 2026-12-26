@@ -41,7 +41,6 @@ TASK_ALREADY_RUNNING = -2
 # panel can tell it apart from the send lines.
 PATROL_SCHEDULE_MARKER = "SPARKFLOW_TASK_MODE=patrol"
 PATROL_TRIGGER_LABEL = "account patrol"
-PATROL_LEAD_MINUTES = 30
 
 TASK_SCHEDULE_MARKERS = (
     "docker compose run --rm task",
@@ -340,45 +339,8 @@ def build_recovery_close_task_command():
     )
 
 
-def build_patrol_task_command():
-    return build_scheduled_task_command(
-        {
-            "SPARKFLOW_TASK_MODE": "patrol",
-            "PYTHONUNBUFFERED": "1",
-        },
-        trigger_label=PATROL_TRIGGER_LABEL,
-    )
-
-
 def is_patrol_schedule_line(line):
     return PATROL_SCHEDULE_MARKER in str(line or "")
-
-
-def patrol_time_for_schedule(schedule):
-    """(hour, minute) of the daily patrol, or None when nothing is scheduled.
-
-    The patrol runs ``PATROL_LEAD_MINUTES`` before the first scheduled send of
-    the day: the window start, or the single fixed run. A send at 00:00 puts
-    the patrol at 23:30 of the previous day.
-    """
-    if not schedule:
-        return None
-    if schedule.get("mode") == "window":
-        first_minute = int(schedule["startHour"]) * 60
-    elif schedule.get("mode") == "fixed":
-        first_minute = int(schedule["hour"]) * 60 + int(schedule["minute"])
-    else:
-        return None
-    patrol_minute = (first_minute - PATROL_LEAD_MINUTES) % (24 * 60)
-    return patrol_minute // 60, patrol_minute % 60
-
-
-def patrol_cron_line(schedule):
-    when = patrol_time_for_schedule(schedule)
-    if when is None:
-        return ""
-    hour, minute = when
-    return f"{minute} {hour} * * * {build_patrol_task_command()} >> {CRON_LOG_PATH} 2>&1"
 
 
 def run_command(args, cwd=None, timeout=120, check=False):
@@ -783,18 +745,13 @@ def get_schedule_alignment(recent_triggers=None):
             detail = "按单次固定时间调度（该模式的时间保存在任务行内）"
         else:
             detail = "配置未启用发送窗口，但 spool 中仍存在窗口式任务行"
-    patrol = _patrol_alignment(
-        enabled,
-        window,
-        lines,
-        patrol_lines,
-        recovery_mode=recovery_mode,
-    )
+    patrol = {"expected": "", "aligned": not patrol_lines,
+              "detail": "仍有旧的定时巡查任务行" if patrol_lines else "发送时检查账号"}
     if not patrol["aligned"]:
         aligned = False
         detail = f"{detail}；{patrol['detail']}"
     triggers = recent_trigger_lines() if recent_triggers is None else recent_triggers
-    # The patrol fires before the window opens; it is not a send trigger.
+    # Ignore historical patrol triggers in send statistics.
     triggers = [line for line in triggers if PATROL_TRIGGER_LABEL not in str(line)]
     missing_triggers = False
     if enabled:
@@ -818,62 +775,6 @@ def get_schedule_alignment(recent_triggers=None):
         "recentTriggerCount": len(triggers),
         "missingTriggers": missing_triggers,
     }
-
-
-def _expected_patrol_time(enabled, window, send_lines, *, recovery_mode=False):
-    """Patrol (hour, minute) the live send lines call for, or None."""
-    if recovery_mode:
-        return 9, 30
-    if enabled:
-        try:
-            return patrol_time_for_schedule(
-                {"mode": "window", "startHour": int(window.get("startHour") or 0)}
-            )
-        except (TypeError, ValueError):
-            return None
-    fixed = [line for line in send_lines if schedule_line_kind(line) == "fixed"]
-    if len(fixed) != 1:
-        return None
-    fields = fixed[0].split()
-    if not (fields[0].isdigit() and fields[1].isdigit()):
-        return None
-    return patrol_time_for_schedule(
-        {"mode": "fixed", "hour": int(fields[1]), "minute": int(fields[0])}
-    )
-
-
-def _patrol_alignment(enabled, window, send_lines, patrol_lines, *, recovery_mode=False):
-    expected = (
-        _expected_patrol_time(
-            enabled,
-            window,
-            send_lines,
-            recovery_mode=recovery_mode,
-        )
-        if send_lines
-        else None
-    )
-    expected_label = f"{expected[0]:02d}:{expected[1]:02d}" if expected else ""
-    actual = []
-    for line in patrol_lines:
-        fields = line.split()
-        if len(fields) >= 2 and fields[0].isdigit() and fields[1].isdigit():
-            actual.append((int(fields[1]), int(fields[0])))
-        else:
-            actual.append(None)
-    if expected is None:
-        aligned = not patrol_lines
-        detail = "没有定时发送，也没有巡查任务行" if aligned else "没有定时发送，但 spool 中仍有巡查任务行"
-    elif actual == [expected]:
-        aligned = True
-        detail = f"每日巡查 {expected_label}（首次发送前 {PATROL_LEAD_MINUTES} 分钟）"
-    elif not patrol_lines:
-        aligned = False
-        detail = f"缺少每日巡查任务行（应为 {expected_label}）"
-    else:
-        aligned = False
-        detail = f"巡查任务行与发送时间不一致（应为 {expected_label}）"
-    return {"aligned": aligned, "expected": expected_label, "detail": detail}
 
 
 def replace_douyin_cron_schedule(crontab_text, time_string):
@@ -941,17 +842,6 @@ def replace_douyin_cron_schedule(crontab_text, time_string):
     # Eligible refusals are handled by the normal planner and the same
     # end-of-window fallback. Never add an extra send hour beyond user config.
 
-    # Recovery mode has one non-sending morning patrol independent of the
-    # operator's business send window; legacy schedules keep their old lead time.
-    patrol_schedule = (
-        {"mode": "fixed", "hour": 10, "minute": 0}
-        if recovery_mode
-        else schedule
-    )
-    patrol_line = patrol_cron_line(patrol_schedule)
-    if patrol_line:
-        updated.append(patrol_line)
-
     normalized = "\n".join(line for line in updated if line.strip())
     if normalized:
         normalized += "\n"
@@ -1010,9 +900,7 @@ def sync_daily_schedule_from_config():
         lines = [line for line in all_lines if not is_patrol_schedule_line(line)]
         kinds = {schedule_line_kind(line) for line in lines}
         if lines and kinds == {"fixed"}:
-            # A single fixed run carries its own time in the task line; only
-            # keep its daily patrol line present and on time.
-            return _sync_fixed_schedule_patrol(lines, all_lines)
+            return _remove_fixed_schedule_patrol(all_lines)
         if not lines and all_lines:
             # Nothing is scheduled to send, so no patrol either: drop it below.
             lines = all_lines
@@ -1083,24 +971,15 @@ def sync_daily_schedule_from_config():
         return _empty_result(stderr=str(exc))
 
 
-def _sync_fixed_schedule_patrol(send_lines, all_lines):
-    """Keep the patrol line of a single fixed-time schedule in step with it."""
+def _remove_fixed_schedule_patrol(all_lines):
+    """Keep fixed and unrelated tasks while removing obsolete timed checks."""
     unchanged = subprocess.CompletedProcess(
         args=["sync-daily-schedule"],
         returncode=0,
         stdout="schedule disabled; existing crontab left unchanged",
         stderr="",
     )
-    if len(send_lines) != 1:
-        return unchanged
-    fields = send_lines[0].split()
-    if not (fields[0].isdigit() and fields[1].isdigit()):
-        return unchanged
-    expected = patrol_cron_line(
-        {"mode": "fixed", "hour": int(fields[1]), "minute": int(fields[0])}
-    )
-    patrol_lines = [line.strip() for line in all_lines if is_patrol_schedule_line(line)]
-    if patrol_lines == [expected.strip()]:
+    if not any(is_patrol_schedule_line(line) for line in all_lines):
         return unchanged
     try:
         kept = [
@@ -1108,7 +987,6 @@ def _sync_fixed_schedule_patrol(send_lines, all_lines):
             for raw_line in read_crontab().splitlines()
             if raw_line.strip() and not is_patrol_schedule_line(raw_line)
         ]
-        kept.append(expected)
         updated = "\n".join(kept) + "\n"
         if running_in_container() and HOST_CRONTAB_PATH.parent.exists():
             HOST_CRONTAB_PATH.write_text(updated, encoding="utf-8")
@@ -1123,11 +1001,11 @@ def _sync_fixed_schedule_patrol(send_lines, all_lines):
                 timeout=10,
             )
             stdout = "crontab updated"
-        logger.info("Synchronized the daily patrol line of the fixed-time schedule")
+        logger.info("Removed obsolete scheduled patrol")
         return subprocess.CompletedProcess(
             args=["sync-daily-schedule"],
             returncode=0,
-            stdout=f"fixed schedule kept; patrol line synchronized ({stdout})",
+            stdout=f"fixed schedule kept; obsolete patrol removed ({stdout})",
             stderr="",
         )
     except Exception as exc:
@@ -1553,6 +1431,7 @@ def _scheduled_send_time(user, target_name, send_window, now):
 
 
 def _base_target_status(account, target_name, now):
+    flame = _cached_flame_info(account, target_name, now)
     return {
         "target": target_name,
         "targetRef": streak_state.resolve_target_ref(account, target_name),
@@ -1576,6 +1455,13 @@ def _base_target_status(account, target_name, now):
         "displayScheduledAt": "",
         "confirmationLabel": "",
         "categoryLabel": "",
+        "flameState": flame["state"],
+        "flameDays": flame["realDays"],
+        "flameRecoverNeedDays": flame["recoverNeedDays"],
+        "flameRecoverRemainingDays": flame["recoverRemainingDays"],
+        "flameEffectList": flame["effectList"],
+        "flameSource": flame["source"],
+        "flameStale": bool(flame.get("stale")),
     }
 
 
@@ -1591,6 +1477,133 @@ def _format_short_time(raw_value, now):
         return parsed.strftime("%H:%M:%S")
     return parsed.strftime("%m-%d %H:%M")
 
+
+def _coerce_epoch(value):
+    try:
+        if value is None or value == "":
+            return None
+        num = float(value)
+        return num if num > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_snapshot_dt(value, tz):
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=tz)
+    return dt.astimezone(tz)
+
+
+def _flame_entry_fresh(account, entry, raw, now, from_flame_cache):
+    tz = now.tzinfo or _schedule_timezone()
+    now_ts = now.timestamp()
+    window_end = _coerce_epoch(raw.get("window_end"))
+    if window_end is None:
+        window_end = _coerce_epoch(raw.get("end"))
+    window_start = _coerce_epoch(raw.get("window_start"))
+    if window_end is not None:
+        if now_ts >= window_end:
+            return False, window_end
+        if window_start is not None and now_ts < window_start - 5:
+            return False, window_end
+        return True, window_end
+    ts_raw = entry.get("updatedAt")
+    if not ts_raw and from_flame_cache:
+        ts_raw = account.get("flame_cache_synced_at")
+    dt = _parse_snapshot_dt(ts_raw, tz)
+    if dt is None:
+        return False, None
+    return dt.date() == now.date(), None
+
+
+def _cached_flame_info(account, target_name, now=None):
+    """Return platform flame state only when its window/cache is still current."""
+    tz = _schedule_timezone()
+    now = now or datetime.now(tz)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=tz)
+    target = streak_state.normalize_target_name(target_name).casefold()
+    target_ref = streak_state.resolve_target_ref(account, target_name)
+    sources = [(e, True) for e in (account.get("flame_cache") or [])] + [
+        (e, False) for e in (account.get("protocol_targets_cache") or [])
+    ]
+    stale_fallback = None
+    for entry, from_cache in sources:
+        if not isinstance(entry, dict):
+            continue
+        nickname = streak_state.normalize_target_name(entry.get("nickname") or "").casefold()
+        matched_names = {streak_state.normalize_target_name(x).casefold() for x in (entry.get("targetNames") or []) if x}
+        refs = set(streak_state._refs_from_record(entry))
+        if target != nickname and target not in matched_names and (not target_ref or target_ref not in refs):
+            continue
+        raw = entry.get("flameInfo") or entry.get("flame_info")
+        if not isinstance(raw, dict):
+            continue
+        try:
+            state = int(raw.get("state"))
+        except (TypeError, ValueError):
+            continue
+        if state not in (1, 2, 3):
+            continue
+
+        def number(name):
+            value = raw.get(name)
+            try:
+                if value is None:
+                    return None
+                num = max(0.0, float(value))
+                return int(num) if num.is_integer() else num
+            except (TypeError, ValueError):
+                return None
+
+        fresh, window_end = _flame_entry_fresh(account, entry, raw, now, from_cache)
+        info = {
+            "realDays": number("real_days"),
+            "recoverNeedDays": number("recover_need_days"),
+            "recoverRemainingDays": number("recover_remaining_days"),
+            "effectList": list(raw.get("effect_list") or []) if isinstance(raw.get("effect_list"), list) else [],
+            "windowEnd": int(window_end) if window_end else None,
+        }
+        if fresh:
+            return {
+                "state": state,
+                "realDays": info["realDays"],
+                "recoverNeedDays": info["recoverNeedDays"],
+                "recoverRemainingDays": info["recoverRemainingDays"],
+                "effectList": info["effectList"],
+                "windowEnd": info["windowEnd"],
+                "source": str(raw.get("source") or "flame_infos"),
+                "stale": False,
+            }
+        if stale_fallback is None or (stale_fallback.get("realDays") is None and info.get("realDays") is not None):
+            stale_fallback = info
+    if stale_fallback is not None:
+        return {
+            "state": None,
+            "realDays": stale_fallback["realDays"],
+            "recoverNeedDays": stale_fallback["recoverNeedDays"],
+            "recoverRemainingDays": stale_fallback["recoverRemainingDays"],
+            "effectList": [],
+            "windowEnd": stale_fallback["windowEnd"],
+            "source": "stale",
+            "stale": True,
+        }
+    return {
+        "state": None,
+        "realDays": None,
+        "recoverNeedDays": None,
+        "recoverRemainingDays": None,
+        "effectList": [],
+        "source": "unavailable",
+        "stale": False,
+        "windowEnd": None,
+    }
 
 def _finalize_target_status(item, now):
     item = dict(item)

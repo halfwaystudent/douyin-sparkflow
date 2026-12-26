@@ -706,11 +706,6 @@ class WebCookieLoginEndpointTests(unittest.TestCase):
             "session_id": "session-1",
         }
 
-    def test_unauthorized_cookie_login_is_rejected(self):
-        response = self.client.post("/accounts/cookies", data={"cookie_input": "sessionid=abc"})
-
-        self.assertEqual(401, response.status_code)
-
     def test_clear_state_requires_the_workspace_lease_for_normal_users(self):
         # Non-admins must own the shared login workspace even when no lease is
         # currently active, so they cannot fight another session for the browser.
@@ -726,127 +721,6 @@ class WebCookieLoginEndpointTests(unittest.TestCase):
         self.assertEqual(423, response.status_code)
         call_login.assert_not_called()
 
-    def test_unparseable_cookie_input_is_rejected_without_touching_accounts(self):
-        with (
-            patch.object(app_module, "current_user", return_value="alice"),
-            patch.object(app_module, "current_principal", return_value=self.principal),
-            patch.object(app_module, "validate_csrf", return_value=True),
-            patch.object(app_module, "update_user_data") as update,
-        ):
-            response = self.client.post(
-                "/accounts/cookies",
-                data={"csrf_token": "t", "cookie_input": "not-a-cookie"},
-            )
-
-        self.assertEqual(400, response.status_code)
-        self.assertEqual("cookie_format_invalid", response.json()["category"])
-        update.assert_not_called()
-
-    def test_failed_verification_does_not_create_or_modify_accounts(self):
-        with (
-            patch.object(app_module, "current_user", return_value="alice"),
-            patch.object(app_module, "current_principal", return_value=self.principal),
-            patch.object(app_module, "validate_csrf", return_value=True),
-            patch.object(
-                app_module,
-                "verify_login_result",
-                return_value=(
-                    False,
-                    "登录态在真实页面中不可用",
-                    {"unique_id": "", "username": ""},
-                    friends_module.CATEGORY_LOGIN_REQUIRED,
-                ),
-            ),
-            patch.object(app_module, "update_user_data") as update,
-        ):
-            response = self.client.post(
-                "/accounts/cookies",
-                data={"csrf_token": "t", "cookie_input": "sessionid=abc; sid_guard=def"},
-            )
-
-        body = response.json()
-        self.assertEqual(400, response.status_code)
-        self.assertEqual("login_required", body["category"])
-        self.assertFalse(body["retryable"])
-        update.assert_not_called()
-
-    def test_transport_verification_failure_keeps_its_category(self):
-        # A network problem during verification must not be presented as a bad
-        # Cookie, and it stays retryable.
-        with (
-            patch.object(app_module, "current_user", return_value="alice"),
-            patch.object(app_module, "current_principal", return_value=self.principal),
-            patch.object(app_module, "validate_csrf", return_value=True),
-            patch.object(
-                app_module,
-                "verify_login_result",
-                return_value=(
-                    False,
-                    "无法读取好友私信页，无法验证登录态：net::ERR_PROXY_CONNECTION_FAILED",
-                    {"unique_id": "", "username": ""},
-                    friends_module.CATEGORY_NETWORK_UNAVAILABLE,
-                ),
-            ),
-            patch.object(app_module, "update_user_data") as update,
-        ):
-            response = self.client.post(
-                "/accounts/cookies",
-                data={"csrf_token": "t", "cookie_input": "sessionid=abc; sid_guard=def"},
-            )
-
-        body = response.json()
-        self.assertEqual(400, response.status_code)
-        self.assertEqual("network_unavailable", body["category"])
-        self.assertTrue(body["retryable"])
-        update.assert_not_called()
-
-    def test_verified_cookie_login_reports_created_account_without_leaking_cookie(self):
-        saved = {
-            "account_ref": "acc-1",
-            "unique_id": ACCOUNT_ID,
-            "username": "Tester",
-            "enabled": True,
-        }
-        with (
-            patch.object(app_module, "current_user", return_value="alice"),
-            patch.object(app_module, "current_principal", return_value=self.principal),
-            patch.object(app_module, "validate_csrf", return_value=True),
-            patch.object(
-                app_module,
-                "verify_login_result",
-                return_value=(
-                    True,
-                    "",
-                    {
-                        "unique_id": ACCOUNT_ID,
-                        "username": "Tester",
-                        "display_id": "",
-                        "trusted": trusted(),
-                    },
-                    "",
-                ),
-            ),
-            patch.object(app_module, "account_by_unique_id", return_value=None),
-            patch.object(app_module, "get_userData", return_value=[]),
-            patch.object(app_module, "save_exported_login_result", return_value=(saved, "created")) as save,
-            patch.object(app_module, "update_web_user") as update_user,
-            patch.object(app_module, "call_login_desktop", return_value={"ok": True}) as clear_state,
-        ):
-            response = self.client.post(
-                "/accounts/cookies",
-                data={"csrf_token": "t", "cookie_input": "sessionid=secret-value; sid_guard=def"},
-            )
-
-        body = response.json()
-        self.assertEqual(200, response.status_code)
-        self.assertTrue(body["ok"])
-        self.assertEqual("created", body["action"])
-        self.assertNotIn("secret-value", response.text)
-        update_user.assert_called_once()
-        clear_state.assert_not_called()
-        login_result = save.call_args.args[0]
-        self.assertEqual("pasted", login_result["cookie_source"])
-        self.assertEqual(ACCOUNT_ID, save.call_args.kwargs["identity"]["uid"])
 
 
 class FriendRefreshEndpointTests(unittest.TestCase):

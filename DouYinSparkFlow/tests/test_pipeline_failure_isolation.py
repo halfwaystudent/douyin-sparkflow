@@ -19,9 +19,9 @@ def _strong_receipt():
 
 
 class PipelineFailureIsolationTests(unittest.TestCase):
-    def test_confirmed_a_then_explicit_8610_b_continues_to_c(self):
+    def test_confirmed_a_then_explicit_8610_b_stops_before_c(self):
         with flow() as (user, page, context, browser, chat, release, run):
-            async def observer(_page, _account, target):
+            async def observer(_page, _account, target, **kwargs):
                 receipt = _strong_receipt()
                 if target == "second":
                     receipt = {
@@ -41,9 +41,10 @@ class PipelineFailureIsolationTests(unittest.TestCase):
 
         now = datetime.now(tasks._schedule_timezone())
         self.assertTrue(tasks._target_sent_today(user, "first", now))
-        self.assertTrue(tasks._target_sent_today(user, "third", now))
+        self.assertFalse(tasks._target_sent_today(user, "third", now))
+        self.assertTrue(streak_state.platform_risk_active(user, now))
         self.assertEqual(user["failure_queue"]["second"]["category"], "send_rejected")
-        self.assertEqual(chat.press.await_count, 3)
+        self.assertEqual(chat.press.await_count, 2)
         self.assertEqual(release.call_count, 1)
 
     def test_pre_dispatch_hang_closes_session_without_target_failures_for_c(self):

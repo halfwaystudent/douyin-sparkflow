@@ -23,8 +23,6 @@ class Context(Resource):
         self.page = page
         self.add_cookies = AsyncMock()
         self.new_page = AsyncMock(return_value=page)
-        self.route = AsyncMock()
-        self.route_web_socket = AsyncMock()
         self.set_default_navigation_timeout = Mock()
         self.set_default_timeout = Mock()
 

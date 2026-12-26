@@ -16,6 +16,11 @@ from fastapi.responses import JSONResponse
 import uvicorn
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
 
+from core.browser_capacity import (
+    BrowserCapacityUnavailable, acquire_browser_capacity, browser_capacity_enabled,
+    guard_browser_profile_mutation, start_leased_browser,
+)
+from core.browser_resources import BrowserResourceUnavailable, ensure_browser_resources
 from core.login import LoginIdentityPending, LoginRequired, collect_login_result, wait_for_logged_in_identity
 from core.streak_state import AUTH_COOKIE_NAMES
 from core.login_interaction import InteractionError, LoginInteraction
@@ -136,6 +141,37 @@ def _is_creator_status_url(url):
         parts = urlsplit(url)
         return (parts.scheme, parts.netloc) == ("https", "creator.douyin.com")
     except ValueError:
+        return False
+
+
+async def _creator_home_ready_for_review(page, current_url):
+    """The new homepage can show its welcome tour without the legacy account card.
+
+    This is only a navigation hint. Never use it to authenticate or export an account.
+    """
+    if not _is_creator_status_url(current_url) or urlsplit(current_url).path not in (
+        "/creator-micro/home", "/creator-micro/home/",
+    ):
+        return False
+    try:
+        return await asyncio.wait_for(page.evaluate(r"""() => {
+            if (location.origin !== 'https://creator.douyin.com' ||
+                !/^\/creator-micro\/home\/?$/.test(location.pathname)) return false;
+            const visible = selector => [...document.querySelectorAll(selector)].filter(el => {
+                const rect = el.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === 'visible';
+            });
+            if (!document.body || /登录|验证|扫码|人机|访问异常|账号异常|风险|实名认证|绑定手机/.test(document.body.innerText) ||
+                visible('iframe, input, textarea, [contenteditable=true], [class*="captcha" i], [class*="verify" i]').length) return false;
+            const dialogs = visible('[role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+            if (dialogs.length > 1 || dialogs.some(el =>
+                !['欢迎', '首页', '下一步', '跳过'].every(word => el.innerText.includes(word)))) return false;
+            return visible('[class*="header" i] [class*="avatar" i]').some(el =>
+                getComputedStyle(el).backgroundImage.startsWith('url(') || (el.matches('img') && el.naturalWidth > 0)) &&
+                visible('[class*="nav" i]').some(el =>
+                    ['首页', '内容管理', '数据中心'].every(word => el.innerText.includes(word)));
+        }"""), timeout=0.5) is True
+    except Exception:
         return False
 
 
@@ -266,6 +302,8 @@ class LoginDesktopManager:
         self._account_guard = None
         self._interaction_selector = None
         self._engine_selection = None
+        self._browser_lease = None
+        self._leased_cleanup_blocked = False
         # One automatic recovery is allowed for one exact context/page/workspace
         # tuple.  This is not a poll counter: repeated GET /qr calls cannot add
         # more navigations after that tuple has used its one attempt.
@@ -277,18 +315,21 @@ class LoginDesktopManager:
     def _qr_blank_recovery_key(self, page):
         return (id(self.context), id(page), self.interaction.token)
 
-    def _activate_account_profile(self, profile):
+    def _activate_account_profile(self, profile, *, launch=False):
         if self._account_guard and self._account_selector != profile.selector:
             raise RuntimeError("account browser profile is still closing")
-        ensure_account_profile_directory(profile)
+        publish_pending = launch or not browser_capacity_enabled()
+        if publish_pending:
+            ensure_account_profile_directory(profile)
         acquired_here = False
         if not self._account_guard:
             self._account_guard = acquire_account_profile_guard(profile)
             acquired_here = True
         try:
-            # Recheck marker ownership after entering the sender's lock domain.
-            ensure_account_profile_directory(profile)
-            mark_account_profile_pending(profile)
+            if publish_pending:
+                # Recheck marker ownership after entering the sender's lock domain.
+                ensure_account_profile_directory(profile)
+                mark_account_profile_pending(profile)
         except BaseException:
             if acquired_here:
                 self._release_account_guard()
@@ -339,6 +380,12 @@ class LoginDesktopManager:
         async with self._lock:
             if self.context and not self._context_is_closed():
                 return
+            if self._browser_lease is not None:
+                close_error = await self._close_browser_unlocked()
+                if isinstance(close_error, asyncio.CancelledError):
+                    raise close_error
+                if close_error is not None:
+                    return
             self._release_account_guard()
             self._return_to_staging()
             self._status_cache = None
@@ -483,12 +530,27 @@ class LoginDesktopManager:
         async with self._lock:
             if self.context and not self._context_is_closed():
                 return
+            if self._browser_lease is not None:
+                close_error = await self._close_browser_unlocked()
+                if close_error is not None:
+                    raise close_error
+            if self._leased_cleanup_blocked:
+                raise BrowserCapacityUnavailable("profile_cleanup_unproven")
             profile_dir = self._active_profile_dir
+            lease = None
+            launch_started = False
             try:
+                # When opted in, select the route first so network preflight
+                # doesn't reserve the shared startup mutex. Acquire before
+                # touching any profile, including staging cookie/cache cleanup.
+                if browser_capacity_enabled():
+                    route = await self._select_network_route()
+                    lease = acquire_browser_capacity(profile_dir=profile_dir)
+                    ensure_browser_resources("launch")
                 if self._active_profile_mode == "account":
                     if not self._account_profile:
                         raise RuntimeError("account browser profile is missing")
-                    self._activate_account_profile(self._account_profile)
+                    self._activate_account_profile(self._account_profile, launch=True)
                     if self._engine_selection is None:
                         self._engine_selection = resolve_browser_engine(
                             self._account_profile.profile_name
@@ -500,12 +562,18 @@ class LoginDesktopManager:
                     profile_dir.mkdir(parents=True, exist_ok=True)
                     # A staging browser that crashed or was killed never went
                     # through stop(), so never start the add-account UI on a login.
-                    await asyncio.to_thread(_purge_login_data, profile_dir)
+                    if lease is None:
+                        await asyncio.to_thread(_purge_login_data, profile_dir)
+                    else:
+                        # Keep the profile lease across all startup mutations;
+                        # do not leave a detached purge thread on cancellation.
+                        _purge_login_data(profile_dir)
                 if self.playwright:
                     await self.playwright.stop()
                     self.playwright = None
-                route = await self._select_network_route()
-                self.playwright = await async_playwright().start()
+                if lease is None:
+                    route = await self._select_network_route()
+                    self.playwright = await async_playwright().start()
                 launch_args = [
                     "--start-maximized",
                     "--window-position=0,0",
@@ -542,32 +610,54 @@ class LoginDesktopManager:
                 overrides = dict(self._engine_selection.launch_overrides())
                 launch_args.extend(list(overrides.pop("args", [])))
                 launch_options.update(overrides)
-                self.context = await self.playwright.chromium.launch_persistent_context(
-                    str(profile_dir),
-                    **launch_options,
-                )
+                def launch(runtime):
+                    return runtime.chromium.launch_persistent_context(str(profile_dir), **launch_options)
+
+                if lease is None:
+                    self.context = await launch(self.playwright)
+                else:
+                    launch_started = True
+                    self.playwright, self.context = await start_leased_browser(
+                        lease, async_playwright, None, launch, persistent=True,
+                    )
+                    self._browser_lease = lease
+                    await self._initialize_browser_page()
             except BaseException:
+                if lease is not None and not launch_started:
+                    lease.release_before_start()
                 close_error = await self._close_browser_unlocked()
-                if self._active_profile_mode == "account" and close_error is None:
+                if lease is not None and self._browser_lease is None and not lease.settled:
+                    self._leased_cleanup_blocked = True
+                if (self._active_profile_mode == "account" and close_error is None
+                        and not self._leased_cleanup_blocked):
                     self._release_account_guard()
                     self._return_to_staging()
                 raise
-            def login_popup(page):
-                if self.interaction.token and page.context is self.interaction.context:
-                    self.page = page
+            if lease is None:
+                await self._initialize_browser_page()
 
-            self.context.on("page", login_popup)
-            self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
-            try:
-                # Fewer animations means the 2-core host renders the QR sooner.
-                await self.page.emulate_media(reduced_motion="reduce")
-            except Exception:
-                pass
+    async def _initialize_browser_page(self):
+        def login_popup(page):
+            if self.interaction.token and page.context is self.interaction.context:
+                self.page = page
+
+        self.context.on("page", login_popup)
+        self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
+        try:
+            # Fewer animations means the 2-core host renders the QR sooner.
+            await self.page.emulate_media(reduced_motion="reduce")
+        except Exception:
+            pass
 
     def _context_is_closed(self):
         if not self.context:
             return True
         impl = getattr(self.context, "_impl_obj", None)
+        if self._browser_lease is not None:
+            # Keep wrappers until the leased stop operation verifies both
+            # Chromium and driver shutdown, even if the client disconnected.
+            browser = self.context.browser
+            return browser is not None and not browser.is_connected()
         if self._active_profile_mode == "account":
             # Beginning close is not the same as Chromium having closed. Keep
             # wrappers/guard until Playwright's completion future proves it.
@@ -604,6 +694,18 @@ class LoginDesktopManager:
         return self.page
 
     async def _close_browser_unlocked(self):
+        if self._browser_lease is not None:
+            try:
+                # This stop includes the tracked context close and Playwright
+                # shutdown. Closing pages separately adds no proof.
+                await asyncio.wait_for(self.playwright.stop(), timeout=10)
+            except BaseException as exc:
+                return exc
+            self.playwright = self.context = self.page = None
+            self._browser_lease = None
+            return None
+        if self._leased_cleanup_blocked:
+            return BrowserCapacityUnavailable("profile_cleanup_unproven")
         close_error = None
         if self.page:
             try:
@@ -645,14 +747,26 @@ class LoginDesktopManager:
                 if not keep_account_profile:
                     self._release_account_guard()
                     self._return_to_staging()
-            elif clear_profile and PROFILE_DIR.exists():
-                shutil.rmtree(PROFILE_DIR, ignore_errors=True)
-                self._engine_selection = None
             elif PROFILE_DIR.exists():
-                await asyncio.to_thread(_purge_login_data, PROFILE_DIR)
+                if browser_capacity_enabled():
+                    # Perform guarded I/O in one worker so caller cancellation
+                    # cannot release the guard while the purge is still running.
+                    await asyncio.to_thread(self._purge_closed_profile, clear_profile)
+                elif clear_profile:
+                    shutil.rmtree(PROFILE_DIR, ignore_errors=True)
+                else:
+                    await asyncio.to_thread(_purge_login_data, PROFILE_DIR)
                 self._engine_selection = None
             self._status_cache = None
             self._status_checked_at = 0.0
+
+    @staticmethod
+    def _purge_closed_profile(clear_profile):
+        with guard_browser_profile_mutation(PROFILE_DIR):
+            if clear_profile:
+                shutil.rmtree(PROFILE_DIR, ignore_errors=True)
+            else:
+                _purge_login_data(PROFILE_DIR)
 
     async def reset(self):
         self.mark_activity()
@@ -729,7 +843,7 @@ class LoginDesktopManager:
             # A failed page inspection is not evidence that Chromium exited.
             # Retain its wrappers and the account guard until explicit cleanup
             # proves closure; otherwise a sender could open the same profile.
-            if self._active_profile_mode == "account":
+            if self._active_profile_mode == "account" or self._browser_lease is not None:
                 return {
                     "running": True,
                     "logged_in": False,
@@ -739,7 +853,7 @@ class LoginDesktopManager:
                     "unique_id": "",
                     "current_url": "",
                     "profile_dir": str(self._active_profile_dir),
-                    "profile_mode": "account",
+                    "profile_mode": self._active_profile_mode,
                     "network": self._network_payload(),
                 }
             self.page = None
@@ -759,6 +873,7 @@ class LoginDesktopManager:
             self._status_checked_at = now
             return dict(payload)
 
+        review_ready = False
         # A loading/missing page or a different origin cannot prove logout.
         login_state_known = False
         if page:
@@ -775,15 +890,15 @@ class LoginDesktopManager:
                         logged_in = login_state_known = True
                     except LoginRequired:
                         login_state_known = True
-                    except (LoginIdentityPending, asyncio.TimeoutError, PlaywrightTimeoutError):
-                        # Cold rendering and a just-finished scan are expected
-                        # to produce an unknown result while the card hydrates.
+                    except LoginIdentityPending:
+                        review_ready = await _creator_home_ready_for_review(page, current_url)
+                    except (asyncio.TimeoutError, PlaywrightTimeoutError):
                         pass
                     except Exception as exc:
                         _log_status_probe_error(exc)
                     if self.context is not context or self.page is not page or page.is_closed() or page.url != current_url:
                         # Discard a result from a replaced context or navigation.
-                        logged_in = login_state_known = False
+                        logged_in = login_state_known = review_ready = False
                         username = unique_id = ""
 
         payload = {
@@ -800,6 +915,8 @@ class LoginDesktopManager:
             "profile_mode": self._active_profile_mode,
             "network": self._network_payload(),
         }
+        if review_ready:
+            payload["review_ready"] = True
         self._status_cache = payload if login_state_known else None
         self._status_checked_at = now if login_state_known else 0.0
         return dict(payload)
@@ -881,8 +998,8 @@ class LoginDesktopManager:
                 page = next((candidate for candidate in self.context.pages if not candidate.is_closed()), None)
                 self.page = page
             if action is not None:
-                await asyncio.wait_for(self.interaction.act(token, page, action), timeout=5)
-                return {"ok": True}
+                state = await asyncio.wait_for(self.interaction.act(token, page, action), timeout=5)
+                return {"ok": True, **(state or {})}
             data = await self.interaction.screenshot(token, page)
             return {"ok": True, "image": base64.b64encode(data).decode("ascii")}
         finally:
@@ -1564,6 +1681,14 @@ def _qr_error(
     )
 
 
+@app.exception_handler(BrowserResourceUnavailable)
+async def _browser_admission_error(_request, exc):
+    waiting = isinstance(exc, BrowserCapacityUnavailable)
+    error_code = "browser_capacity_unavailable" if waiting else "browser_resource_unavailable"
+    message = "浏览器资源繁忙，请稍后重试" if waiting else "可用内存不足，请稍后重试"
+    return _qr_error(503, error_code, message, retry_after=5)
+
+
 @app.get("/health")
 async def health():
     return {"ok": True}
@@ -1617,6 +1742,8 @@ async def open_login(request: Request):
             status_code=502,
             detail={"code": "LOGIN_NETWORK_UNAVAILABLE", "message": str(exc), "checks": exc.checks},
         ) from exc
+    except BrowserResourceUnavailable:
+        raise
     except PlaywrightTimeoutError:
         code, message = QR_ERROR_SPECS["login_navigation_timeout"]
         return _qr_error(code, "login_navigation_timeout", message, retry_after=2)
@@ -1671,6 +1798,8 @@ async def clear_login_state():
             status_code=502,
             detail={"code": "LOGIN_NETWORK_UNAVAILABLE", "message": str(exc), "checks": exc.checks},
         ) from exc
+    except BrowserResourceUnavailable:
+        raise
     except RuntimeError:
         code, message = QR_ERROR_SPECS["qr_page_busy"]
         return _qr_error(code, "qr_page_busy", message, retry_after=2)
@@ -1700,6 +1829,8 @@ async def refresh_qr(request: Request):
             status_code=502,
             detail={"code": "LOGIN_NETWORK_UNAVAILABLE", "message": str(exc), "checks": exc.checks},
         ) from exc
+    except BrowserResourceUnavailable:
+        raise
     except RuntimeError:
         # Another request currently owns the login page.
         code, message = QR_ERROR_SPECS["qr_page_busy"]
@@ -1733,6 +1864,8 @@ async def export(request: Request):
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=exc.status)
     except (TypeError, ValueError):
         return JSONResponse({"ok": False, "error": "登录工作区凭据格式无效"}, status_code=400)
+    except BrowserResourceUnavailable:
+        raise
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "result": result}

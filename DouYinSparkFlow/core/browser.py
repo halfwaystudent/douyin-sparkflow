@@ -14,6 +14,7 @@ from filelock import FileLock, Timeout as FileLockTimeout
 from playwright.async_api import async_playwright
 from rich.console import Console
 
+from core.browser_capacity import BrowserCapacityUnavailable, acquire_browser_capacity, start_leased_browser
 from core.browser_engine import prepare_profile_engine, resolve_browser_engine
 from core.browser_resources import ensure_browser_resources
 from utils.config import (
@@ -134,6 +135,10 @@ async def select_douyin_network_mode(target_url, profile_name=None):
             if status is not None and status < 500:
                 return network_mode
             failures.append(f"{network_mode}: HTTP {status}")
+        except BrowserCapacityUnavailable:
+            # Capacity deferral is not a network failure. Trying another
+            # route immediately would issue a second admission request.
+            raise
         except Exception as exc:
             failures.append(f"{network_mode}: {exc}")
         finally:
@@ -361,14 +366,20 @@ async def get_browser(GUI=False, network_mode=None, profile_name=None):
     ensure_browser_resources("launch")
     engine_selection = resolve_browser_engine(profile_name)
     playwright = None
+    lease = acquire_browser_capacity()
+
+    def launch(runtime):
+        return runtime.chromium.launch(**_browser_launch_options(
+            GUI, network_mode=network_mode, engine_selection=engine_selection,
+        ))
 
     try:
-        playwright = await async_playwright().start()
-        browser = await playwright.chromium.launch(
-            **_browser_launch_options(
-                GUI, network_mode=network_mode, engine_selection=engine_selection
+        if lease is not None:
+            return await start_leased_browser(
+                lease, async_playwright, ensure_browser_resources, launch,
             )
-        )
+        playwright = await async_playwright().start()
+        browser = await launch(playwright)
         return playwright, browser
     except Exception as exc:
         if playwright is not None:
@@ -390,7 +401,16 @@ async def get_browser(GUI=False, network_mode=None, profile_name=None):
         raise
 
 
-async def get_persistent_browser_context(profile_name, GUI=False, root=None, network_mode=None):
+async def get_persistent_browser_context(
+    profile_name,
+    GUI=False,
+    root=None,
+    network_mode=None,
+    *,
+    service_workers=None,
+    accept_downloads=None,
+    offline=None,
+):
     configure_playwright_environment()
     # Same pre-launch memory gate as get_browser: a persistent profile still
     # spawns a full Chromium process and must not start under memory pressure.
@@ -398,20 +418,40 @@ async def get_persistent_browser_context(profile_name, GUI=False, root=None, net
 
     profile_dir = browser_profile_root(root) / sanitize_profile_name(profile_name)
     engine_selection = resolve_browser_engine(profile_name)
-    prepare_profile_engine(profile_dir, engine_selection)
-    profile_dir.mkdir(parents=True, exist_ok=True)
-
     playwright = None
-    try:
-        playwright = await async_playwright().start()
+    lease = acquire_browser_capacity(profile_dir=profile_dir)
+
+    def prepare():
+        prepare_profile_engine(profile_dir, engine_selection)
+        profile_dir.mkdir(parents=True, exist_ok=True)
+
+    def prepare_leased(check):
+        ensure_browser_resources(check)
+        prepare()
+
+    def launch(runtime):
         launch_options = _browser_launch_options(
-            GUI, network_mode=network_mode, engine_selection=engine_selection
+            GUI, network_mode=network_mode, engine_selection=engine_selection,
         )
         launch_options["viewport"] = {"width": 1600, "height": 1000}
-        context = await playwright.chromium.launch_persistent_context(
-            str(profile_dir),
-            **launch_options,
-        )
+        if service_workers is not None:
+            launch_options["service_workers"] = service_workers
+        if accept_downloads is not None:
+            launch_options["accept_downloads"] = accept_downloads
+        if offline is not None:
+            launch_options["offline"] = offline
+        return runtime.chromium.launch_persistent_context(str(profile_dir), **launch_options)
+
+    if lease is None:
+        prepare()
+    try:
+        if lease is not None:
+            runtime, context = await start_leased_browser(
+                lease, async_playwright, prepare_leased, launch, persistent=True,
+            )
+            return runtime, context, profile_dir
+        playwright = await async_playwright().start()
+        context = await launch(playwright)
         return playwright, context, profile_dir
     except Exception as exc:
         if playwright is not None:

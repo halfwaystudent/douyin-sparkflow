@@ -1,4 +1,4 @@
-"""One shared cooled retry for narrowly identified browser 8610/8101 refusals.
+"""One cooled retry for narrowly identified browser 8101 refusals.
 
 This is not a change to receipt acceptance or the terminal-category set.
 The reservation lives outside replaceable target outcome rows.
@@ -124,14 +124,14 @@ def _integer(value, expected):
     return type(value) is int and value == expected
 
 
-def explicit_retryable_rejection(account, target, now):
+def _recognized_refusal(account, target, now):
     """Require matching structured rejection evidence, never a reason string.
 
     Keep 8610's existing 3/2/2 contract. The recorded 8101 layout is 0/0/1,
     with the refusal inside check_message, despite outer fields saying OK.
     Require understood protobuf/JSON provenance for that additional layout.
     Self-visible-only results and incomplete historical receipts stay terminal.
-    Both refusal codes share the same reservation; changing code is no reset.
+    Classify legacy 8610 evidence separately from retry permission.
     """
     state = streak_state.target_state(account, target, now)
     entry = streak_state.failure_entry(account, target, now.tzinfo)
@@ -166,9 +166,15 @@ def explicit_retryable_rejection(account, target, now):
     )
 
 
+def explicit_retryable_rejection(account, target, now):
+    return bool(_recognized_refusal(account, target, now)
+                and streak_state.failure_entry(account, target, now.tzinfo)
+                ['serverReceipt']['protoCheckCodes']['status_code'] == 8101)
+
+
 def explicit_8610(account, target, now):
-    """Compatibility predicate: preserve its original 8610-only meaning."""
-    return bool(explicit_retryable_rejection(account, target, now)
+    """Recognize historical risk signals without authorizing a retry."""
+    return bool(_recognized_refusal(account, target, now)
                 and streak_state.failure_entry(account, target, now.tzinfo)
                 ['serverReceipt']['protoCheckCodes']['status_code'] == 8610)
 

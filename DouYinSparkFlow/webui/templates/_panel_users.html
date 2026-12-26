@@ -1,0 +1,90 @@
+<section class="card settings-section" id="users">
+      <div class="card-head">
+        <div>
+          <h2><i data-lucide="users-round"></i>Web 用户</h2>
+          <p>给朋友开一个普通用户，只能看到分配给他的抖音账号。管理员始终能看到全部账号。</p>
+        </div>
+        <span class="pill">{{ web_users|length }} 个普通用户</span>
+      </div>
+
+      <details class="fold" {% if not web_users %}open{% endif %}>
+        <summary>
+          <span class="account-ident">
+            <span class="account-avatar"><i data-lucide="user-plus"></i></span>
+            <span class="account-name"><strong>新建用户</strong><small>账号绑定以后也可以调整</small></span>
+          </span>
+          <i class="fold-chevron" data-lucide="chevron-down"></i>
+        </summary>
+        <div class="fold-body">
+          <form method="post" action="/admin/users/create" class="form-stack">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <div class="form-grid">
+              <label class="field"><span>用户名</span><input type="text" name="username" pattern="[A-Za-z0-9_.-]+" required><small>字母、数字、下划线、点或短横线</small></label>
+              <label class="field"><span>初始密码</span><input type="password" name="password" autocomplete="new-password" minlength="10" title="至少 10 位，包含字母、数字、符号中的至少两种" required></label>
+            </div>
+            <label class="check"><input type="checkbox" name="enabled" checked><span>允许登录</span></label>
+            <fieldset>
+              <legend>分配账号（可多选，也可以先不选）</legend>
+              <div class="check-grid">
+                {% for account in all_accounts %}
+                <label class="check"><input type="checkbox" name="account_refs" value="{{ account.account_ref }}"><span>{{ account.username }}（{{ account.unique_id }}）</span></label>
+                {% else %}
+                <p class="muted compact">当前没有可分配的抖音账号。</p>
+                {% endfor %}
+              </div>
+            </fieldset>
+            <div class="form-actions"><button class="button button-primary" type="submit"><i data-lucide="user-plus"></i><span>创建用户</span></button></div>
+          </form>
+        </div>
+      </details>
+
+      <div class="user-list">
+        {% for web_user in web_users %}
+        <details class="fold">
+          <summary>
+            <span class="account-ident">
+              <span class="account-avatar">{{ (web_user.username or "U")[:1] }}</span>
+              <span class="account-name"><strong>{{ web_user.username }}</strong><small>{{ web_user.account_refs|length }} 个绑定账号</small></span>
+            </span>
+            <span class="summary-metrics"><span class="pill {% if web_user.enabled %}success{% else %}warning{% endif %}">{% if web_user.registration_pending %}待审核{% elif web_user.enabled %}可登录{% else %}已停用{% endif %}</span></span>
+            <i class="fold-chevron" data-lucide="chevron-down"></i>
+          </summary>
+          <div class="fold-body">
+            <form method="post" action="/admin/users/{{ web_user.username }}/update" class="form-stack">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <div class="form-grid">
+                <label class="field"><span>用户名</span><input type="text" name="new_username" value="{{ web_user.username }}" pattern="[A-Za-z0-9_.-]+" required></label>
+                <label class="field"><span>重置密码（留空不修改）</span><input type="password" name="password" autocomplete="new-password" minlength="10" title="至少 10 位，包含字母、数字、符号中的至少两种"></label>
+              </div>
+              <label class="check"><input type="checkbox" name="enabled" {% if web_user.enabled %}checked{% endif %}><span>允许登录</span></label>
+              <fieldset>
+                <legend>绑定账号（全部不选表示解除所有绑定）</legend>
+                <div class="check-grid">
+                  {% for account in all_accounts %}
+                  <label class="check"><input type="checkbox" name="account_refs" value="{{ account.account_ref }}" {% if account.account_ref in web_user.account_refs %}checked{% endif %}><span>{{ account.username }}（{{ account.unique_id }}）</span></label>
+                  {% else %}
+                  <p class="muted compact">当前没有可分配的抖音账号。</p>
+                  {% endfor %}
+                </div>
+              </fieldset>
+              <div class="form-actions"><button class="button button-primary" type="submit"><i data-lucide="check"></i><span>保存用户</span></button></div>
+            </form>
+            <form method="post" action="/admin/users/{{ web_user.username }}/revoke-sessions" data-confirm="撤销该用户的所有登录会话？用户可以用原密码重新登录。">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button class="button button-secondary button-sm" type="submit"><i data-lucide="log-out"></i><span>退出所有会话</span></button>
+            </form>
+            {% if passkeys_enabled %}
+            <form method="post" action="/admin/users/{{ web_user.username }}/revoke-passkeys" data-confirm="移除该用户的全部通行密钥并撤销会话？用户仍可用密码登录。">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button class="button button-danger button-sm" type="submit">移除全部通行密钥</button>
+            </form>
+            {% endif %}
+            <form method="post" action="/admin/users/{{ web_user.username }}/delete" data-confirm-title="删除 Web 用户" data-confirm="只删除 Web 用户并解除账号绑定，不删除抖音账号数据。确认继续吗？" data-confirm-accept="确认删除">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button class="button button-danger button-sm" type="submit"><i data-lucide="trash-2"></i><span>删除用户</span></button>
+            </form>
+          </div>
+        </details>
+        {% endfor %}
+      </div>
+    </section>

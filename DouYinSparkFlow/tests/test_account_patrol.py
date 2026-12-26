@@ -353,6 +353,7 @@ class LoginFailurePatrolTests(unittest.TestCase):
         self.assertEqual(before_counts(account), before_counts(stored(self.path)))
 
     def test_passing_patrol_lifts_its_own_failure(self):
+        self.path = isolate_account_data(self, [bound_identity(base_account())])
         harness = PatrolHarness(self, login_prompt=True)
         harness.run()
         PatrolHarness(self).run()
@@ -805,43 +806,19 @@ class PatrolCronTests(unittest.TestCase):
     def _patrol_lines(text):
         return [line for line in text.splitlines() if ops.is_patrol_schedule_line(line)]
 
-    def test_window_start_ten_patrols_at_nine_thirty(self):
-        crontab = ops.replace_douyin_cron_schedule("", "10:00-18:00/20m")
+    LEGACY_LINE = "30 9 * * * SPARKFLOW_TASK_MODE=patrol bash /app/scripts/run_scheduled_task.sh"
 
-        lines = self._patrol_lines(crontab)
-        self.assertEqual(1, len(lines))
-        self.assertTrue(lines[0].startswith("30 9 * * * "))
-        self.assertIn("SPARKFLOW_TRIGGER_LABEL='account patrol'", lines[0])
-        self.assertIn("bash /app/scripts/run_scheduled_task.sh", lines[0])
-        self.assertTrue(lines[0].endswith(f">> {ops.CRON_LOG_PATH} 2>&1"))
-        self.assertEqual("patrol", ops.schedule_line_kind(lines[0]))
-        self.assertTrue(line_should_run(lines[0], datetime(2026, 10, 14, 9, 30))[0])
-        self.assertFalse(line_should_run(lines[0], datetime(2026, 10, 14, 10, 0))[0])
+    def test_legacy_patrol_never_runs(self):
+        self.assertEqual("patrol", ops.schedule_line_kind(self.LEGACY_LINE))
+        self.assertFalse(line_should_run(self.LEGACY_LINE, datetime(2026, 10, 14, 9, 30))[0])
 
-    def test_midnight_window_patrols_the_evening_before(self):
-        crontab = ops.replace_douyin_cron_schedule("", "00:00-08:00/20m")
-        self.assertTrue(self._patrol_lines(crontab)[0].startswith("30 23 * * * "))
-
-    def test_fixed_time_patrols_thirty_minutes_before_it(self):
-        self.assertTrue(
-            self._patrol_lines(ops.replace_douyin_cron_schedule("", "08:15"))[0].startswith("45 7 * * * ")
-        )
-        self.assertTrue(
-            self._patrol_lines(ops.replace_douyin_cron_schedule("", "00:10"))[0].startswith("40 23 * * * ")
-        )
-
-    def test_no_scheduled_send_means_no_patrol(self):
-        self.assertIsNone(ops.patrol_time_for_schedule(None))
-        self.assertEqual("", ops.patrol_cron_line({}))
-
-    def test_resaving_replaces_the_patrol_line_instead_of_adding_one(self):
-        first = ops.replace_douyin_cron_schedule("MAILTO=\"\"\n", "10:00-18:00/20m")
-        second = ops.replace_douyin_cron_schedule(first, "08:00-20:00/20m")
-
-        lines = self._patrol_lines(second)
-        self.assertEqual(1, len(lines))
-        self.assertTrue(lines[0].startswith("30 7 * * * "))
-        self.assertIn('MAILTO=""', second)
+    def test_schedules_remove_legacy_patrol(self):
+        for schedule in ("10:00-18:00/20m", "00:00-08:00/20m", "08:15", "00:10"):
+            with self.subTest(schedule=schedule):
+                cron = ops.replace_douyin_cron_schedule("MAILTO=admin\n" + self.LEGACY_LINE, schedule)
+                self.assertEqual([], self._patrol_lines(cron))
+                self.assertIn("MAILTO=admin", cron)
+                self.assertTrue(any("run_scheduled_task.sh" in line for line in cron.splitlines()))
 
     def test_saving_the_window_updates_the_spool(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -857,11 +834,11 @@ class PatrolCronTests(unittest.TestCase):
 
         self.assertEqual(0, result.returncode)
         lines = self._patrol_lines(text)
-        self.assertEqual(1, len(lines))
-        self.assertTrue(lines[0].startswith("30 11 * * * "))
+        self.assertEqual([], lines)
+        self.assertIn("run_scheduled_task.sh", text)
 
     def test_current_schedule_ignores_the_patrol_line(self):
-        crontab = ops.replace_douyin_cron_schedule("", "18:20")
+        crontab = self.LEGACY_LINE + "\n" + ops.replace_douyin_cron_schedule("", "18:20")
         # Put the patrol first, as a hand-edited spool might.
         reordered = "\n".join(sorted(crontab.splitlines(), key=lambda line: not ops.is_patrol_schedule_line(line)))
         with (
@@ -872,7 +849,7 @@ class PatrolCronTests(unittest.TestCase):
 
     def test_alignment_recognises_the_patrol_line(self):
         window = {"enabled": True, "startHour": 10, "endHour": 18, "scheduleIntervalMinutes": 20}
-        full = ops.replace_douyin_cron_schedule("", "10:00-18:00/20m")
+        full = self.LEGACY_LINE + "\n" + ops.replace_douyin_cron_schedule("", "10:00-18:00/20m")
         without_patrol = "\n".join(
             line for line in full.splitlines() if not ops.is_patrol_schedule_line(line)
         )
@@ -882,14 +859,14 @@ class PatrolCronTests(unittest.TestCase):
             with patch.object(ops, "read_crontab", return_value=without_patrol):
                 missing = ops.get_schedule_alignment(recent_triggers=[])
 
-        self.assertTrue(aligned["aligned"], aligned["detail"])
+        self.assertFalse(aligned["aligned"])
         self.assertEqual(["window"], aligned["kinds"])
-        self.assertEqual("09:30", aligned["patrolExpected"])
-        self.assertTrue(aligned["patrolAligned"])
-        self.assertFalse(missing["aligned"])
-        self.assertIn("缺少每日巡查任务行", missing["detail"])
+        self.assertEqual("", aligned["patrolExpected"])
+        self.assertFalse(aligned["patrolAligned"])
+        self.assertTrue(missing["aligned"])
+        self.assertIn("旧的定时巡查", aligned["detail"])
 
-    def test_sync_adds_patrol_to_a_fixed_schedule_once(self):
+    def test_sync_removes_patrol_from_fixed_schedule_once(self):
         fixed_only = "\n".join(
             line
             for line in ops.replace_douyin_cron_schedule("", "18:20").splitlines()
@@ -897,7 +874,7 @@ class PatrolCronTests(unittest.TestCase):
         ) + "\n"
         with tempfile.TemporaryDirectory() as temp_dir:
             cron_path = Path(temp_dir) / "root"
-            cron_path.write_text(fixed_only, encoding="utf-8")
+            cron_path.write_text(self.LEGACY_LINE + "\n" + fixed_only, encoding="utf-8")
             read = lambda: cron_path.read_text(encoding="utf-8")  # noqa: E731
             with (
                 patch.object(ops, "HOST_CRONTAB_PATH", cron_path),
@@ -911,12 +888,11 @@ class PatrolCronTests(unittest.TestCase):
 
         self.assertEqual(once, twice)
         lines = self._patrol_lines(once)
-        self.assertEqual(1, len(lines))
-        self.assertTrue(lines[0].startswith("50 17 * * * "))
+        self.assertEqual([], lines)
         self.assertEqual(1, sum(1 for line in once.splitlines() if line.startswith("20 18 ")))
 
     def test_sync_drops_a_patrol_line_without_any_send(self):
-        lonely = self._patrol_lines(ops.replace_douyin_cron_schedule("", "18:20"))[0] + "\n"
+        lonely = self.LEGACY_LINE + "\n"
         with tempfile.TemporaryDirectory() as temp_dir:
             cron_path = Path(temp_dir) / "root"
             cron_path.write_text(lonely, encoding="utf-8")
@@ -1050,8 +1026,8 @@ class PatrolWebTests(unittest.TestCase):
         with patch.object(app_module, "get_web_users", return_value=[]):
             page = self.client.get("/accounts").text
 
-        self.assertIn("账号巡查", page)
-        self.assertIn("立即巡查", page)
+        self.assertIn("历史巡查记录", page)
+        self.assertIn("巡查账号", page)
         self.assertIn(
             f'data-patrol-url="/accounts/{ACCOUNT_ID}/patrol?ref=acc-1&amp;generation="',
             page,
@@ -1167,10 +1143,8 @@ class PatrolCancellationAndPushTests(unittest.TestCase):
             ))
             stack.enter_context(patch.object(patrol, "release_browser_account_lock", side_effect=release))
             stack.enter_context(patch.object(patrol, "douyin_network_modes", return_value=["direct"]))
+            stack.enter_context(patch.object(patrol, "MIN_RETRY_BUDGET_SECONDS", 0))
             stack.enter_context(patch.object(patrol, "account_timeout_seconds", return_value=0.01))
-            # The retry gate refuses a shorter budget than MIN_RETRY_BUDGET_SECONDS;
-            # scale the floor down so the tiny test timeout still starts one attempt.
-            stack.enter_context(patch.object(patrol, "MIN_RETRY_BUDGET_SECONDS", 0.001))
             result = asyncio.run(patrol.patrol_account(
                 account,
                 now=NOW,

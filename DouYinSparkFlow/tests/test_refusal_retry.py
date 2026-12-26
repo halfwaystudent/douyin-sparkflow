@@ -8,7 +8,7 @@ TZ = timezone(timedelta(hours=8))
 NOW = datetime(2026, 10, 29, 16, 0, tzinfo=TZ)
 WINDOW = {'enabled': True, 'startHour': 10, 'endHour': 17, 'scheduleIntervalMinutes': 20}
 
-def account():
+def refused_8610():
     a = {'unique_id': 'demo', 'username': 'demo', 'targets': ['friend'], 'enabled': True}
     t = NOW - timedelta(minutes=31)
     streak_state.mark_failed(a, 'friend', category='send_rejected', reason='8610', retryable=False, now=t)
@@ -20,12 +20,24 @@ def account():
     }}}
     return a
 
+def account():
+    user = refused_8610()
+    user['failure_queue']['friend']['serverReceipt'] = {
+        'call': 'message_send', 'httpStatus': 200, 'ok': False,
+        'protoParsed': True, 'protoOk': False, 'protoRefusalUnderstood': True,
+        'protoStatusCode': 0, 'protoSendStatus': 0, 'protoCheckCode': 0,
+        'protoCheckCodes': {'status_code': 8101, 'raw_check_code': 1},
+        'rejection': {'key': 'status_code', 'value': 8101, 'source': 'raw'},
+    }
+    return user
+
+
 class RefusalRetryTests(unittest.TestCase):
     def setUp(self):
         self.env = patch.dict('os.environ', {'SPARKFLOW_MANUAL_RUN': '', 'SPARKFLOW_FALLBACK_PHASE': '', 'SPARKFLOW_TIMEZONE': 'Asia/Shanghai'})
         self.env.start(); self.addCleanup(self.env.stop)
 
-    def test_cooled_8610_is_due_only_at_final_fallback(self):
+    def test_cooled_8101_is_due_only_at_final_fallback(self):
         self.assertEqual(tasks._select_due_targets(account(), WINDOW, NOW)[0], [])
         with patch.dict('os.environ', {'SPARKFLOW_FALLBACK_PHASE': '1'}):
             self.assertEqual(tasks._select_due_targets(account(), WINDOW, NOW.replace(hour=17))[0], ['friend'])
@@ -55,7 +67,7 @@ class RefusalRetryTests(unittest.TestCase):
         from core import refusal_retry
         variants = [
             ('protoParsed', False), ('protoOk', True), ('ok', True),
-            ('protoStatusCode', '0'), ('protoSendStatus', 0), ('jsonOk', True),
+            ('protoStatusCode', '0'), ('protoSendStatus', 3), ('jsonOk', True),
             ('protoCheckCodes', {'status_code': '8610', 'raw_check_code': 2}),
             ('protoCheckCodes', {'status_code': 8610, 'raw_check_code': 2, 'other': 1}),
             ('rejection', {'key': 'status_code', 'value': '8610'}),
@@ -159,7 +171,7 @@ class RefusalRetryTests(unittest.TestCase):
             self.assertEqual(tasks._select_due_targets(account(), WINDOW, end)[0], ['friend'])
             late = account()
             late_time = end - timedelta(minutes=10)
-            streak_state.mark_failed(late, 'friend', category='send_rejected', reason='8610', retryable=False, now=late_time)
+            streak_state.mark_failed(late, 'friend', category='send_rejected', reason='8101', retryable=False, now=late_time)
             late['failure_queue']['friend']['lastAttemptAt'] = late_time.isoformat(timespec='seconds')
             self.assertEqual(tasks._select_due_targets(late, WINDOW, end)[0], [])
             from core import refusal_retry
@@ -221,14 +233,14 @@ class RefusalRetryTests(unittest.TestCase):
 
         self.assertTrue(refusal_retry.used_today(user, "friend", at, schedule_timezone=ZoneInfo("Asia/Tokyo")))
 
-    def test_personal_timezone_keeps_same_day_8610_eligible_across_global_midnight(self):
+    def test_personal_timezone_keeps_same_day_8101_eligible_across_global_midnight(self):
         from core import refusal_retry
         from zoneinfo import ZoneInfo
         attempt = datetime(2026, 11, 3, 0, 30, tzinfo=ZoneInfo("Asia/Tokyo"))
         fallback = datetime(2026, 11, 3, 23, 59, tzinfo=ZoneInfo("Asia/Tokyo"))
         user = account()
         receipt = deepcopy(user["failure_queue"]["friend"]["serverReceipt"])
-        streak_state.mark_failed(user, "friend", category="send_rejected", reason="8610", retryable=False, now=attempt)
+        streak_state.mark_failed(user, "friend", category="send_rejected", reason="8101", retryable=False, now=attempt)
         user["failure_queue"] = {"friend": {"category": "send_rejected", "lastAttemptAt": attempt.isoformat(timespec="seconds"), "serverReceipt": receipt}}
 
         self.assertTrue(refusal_retry.eligible(user, "friend", fallback, schedule_timezone=ZoneInfo("Asia/Tokyo")))

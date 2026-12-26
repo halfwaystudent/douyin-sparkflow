@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 import os
 import uuid
 
-from core import recovery_queue as Q, refusal_retry, streak_state
+from core import personal_streak, recovery_queue as Q, refusal_retry, streak_state
 
 TICKET = '_automatic_recovery'
 PAGE_CATEGORIES = {'browser_stage_timeout', 'friend_list_unavailable',
@@ -51,7 +51,8 @@ def permitted(account, target, now, *, source=None):
     """Recheck against a fresh ledger, never a stale planner result."""
     t = _tasks()
     source = source if source is not None else account
-    if (not Q.enabled() or not Q.allowed_now(now)
+    if (streak_state.platform_risk_active(account, now)
+            or not Q.enabled() or not Q.allowed_now(now)
             or not account.get('enabled', True)
             or not streak_state.preflight_account(account, now).get('healthy')
             or account.get('browser_cleanup_blocked')
@@ -109,9 +110,12 @@ def dispatch_allowed(user, now=None, target=None):
     """Called inside the queued Enter task as well as before browser launch."""
     t = _tasks()
     ticket = user.get(TICKET)
+    if personal_streak.unified_schedule_enabled():
+        return not bool(ticket)  # only explicitly invoked manual work reaches this legacy hook
     if not Q.enabled():
         return not bool(ticket)  # Revoking the policy revokes queued recovery work.
-    now = now or clock()
+    sample_clock = now is None
+    now = clock() if sample_clock else now
     if not Q.allowed_now(now, day=ticket.get('day') if isinstance(ticket, dict) else None):
         return False
     if not ticket:
@@ -137,25 +141,29 @@ def dispatch_allowed(user, now=None, target=None):
             or not streak_state.preflight_account(fresh, now).get('healthy')
             or fresh.get('browser_cleanup_blocked') or Q.account_blocked(fresh, now)):
         return False
-    return Q.reservation_matches(fresh, target, now, ticket.get('runId'), reservation)
+    # Sample after the ledger read as it can delay a queued Enter past cutoff.
+    return Q.reservation_matches(fresh, target, clock() if sample_clock else now,
+                                 ticket.get('runId'), reservation)
 
 
 def claim(user, target, run_id):
     """Persist queue reservation and in-flight claim together, then read back."""
     t = _tasks()
-    now = clock()
     ticket = user.get(TICKET) or {}
     ticket_targets = _ticket_targets(ticket)
     scope_ok, _ = t._sender_scope_timezone(user)
     if (not scope_ok or ticket.get('runId') != run_id
             or (ticket_targets and target not in ticket_targets)
-            or not Q.allowed_now(now, day=ticket.get('day'))
+            or not Q.allowed_now(clock(), day=ticket.get('day'))
             or not t.personal_streak.authorized(user)):
         return False
 
     def mutate(accounts):
+        # The account lock can be contended; pre-lock time is not authority.
+        now = clock()
         fresh = streak_state.find_matching_account(accounts, user)
-        if (fresh is None or not fresh.get('enabled', True)
+        if (not Q.allowed_now(now, day=ticket.get('day'))
+                or fresh is None or not fresh.get('enabled', True)
                 or not streak_state.preflight_account(fresh, now).get('healthy')
                 or not permitted(fresh, target, now, source=user)):
             return None, False
@@ -177,6 +185,7 @@ def claim(user, target, run_id):
         return False
     _saved_account, token = saved
     fresh = streak_state.find_matching_account(t.get_userData(force_reload=True), user)
+    now = clock()
     if (fresh is None or not Q.reservation_matches(fresh, target, now, run_id, token)):
         return False
     state = streak_state.target_state(fresh, target, now)
@@ -202,6 +211,8 @@ def record_account_fault(account, now, category, source_at):
 
 
 def _synchronize(account, window, now):
+    if streak_state.platform_risk_active(account, now):
+        return
     t = _tasks()
     failure = account.get('account_failure') or {}
     if failure.get('category') in PAGE_CATEGORIES and _same_day(failure.get('lastAttemptAt'), now):
@@ -270,7 +281,8 @@ def project_due(user, window, now):
             continue
         if window.get('enabled') and permitted(user, target, now, source=user):
             due.append(target)
-        elif _blocked_target(user, target, now) or row.get('state') == 'claimed':
+        elif (_blocked_target(user, target, now) or row.get('state') == 'claimed'
+              or Q.get_automatic_retry_block_reason(row, now) is not None):
             excluded.append(target)
         else:
             at = _at(row.get('nextAttemptAt')) if row else (

@@ -1,18 +1,14 @@
-"""Run-result notifications: immediate failure notices and the daily summary.
+"""Immediate failure notices, legacy daily summaries and account window closes.
 
-Decisions come from the same per-target state the run report uses. The dedupe
-keys and summary dates live in logs/notify_state.json so a restart on the same
-local day does not repeat a notice.
-
-"Final point" of a day is the end-of-window fallback run (SPARKFLOW_FALLBACK_PHASE=1,
-the last scheduled run of the window), or the single scheduled run when the
-window is disabled. Only at that point are unconfirmed targets counted as failed.
+The dedupe keys and summary dates live in logs/notify_state.json so a restart
+on the same local day does not repeat a notice. The legacy run hook derives
+results from per-target state; account window closes use scheduler outcomes.
 """
 import json
 import logging
 import os
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from filelock import FileLock
@@ -29,7 +25,7 @@ STATE_KEEP_DAYS = 7
 SUMMARY_LINE_LIMIT = 30
 RUN_FAILED_CATEGORY = "run_failed"
 UNFINISHED_CATEGORY = "unfinished"
-SKIPPED_STATUSES = {"skipped_task_in_progress", "skipped_no_enabled_accounts"}
+SKIPPED_STATUSES = {"skipped_task_in_progress", "skipped_no_enabled_accounts", "deferred_personal_pre_send"}
 
 BROWSER_BATCH_FAILURES = {"browser_dialog_blocked", "browser_stage_timeout", "browser_cleanup_blocked", "browser_cleanup_timeout", "browser_account_timeout"}
 
@@ -277,7 +273,11 @@ def _load_state(path):
         data = {}
     dedupe = data.get("dedupe") if isinstance(data.get("dedupe"), dict) else {}
     summaries = data.get("summaries") if isinstance(data.get("summaries"), dict) else {}
-    return {"dedupe": dict(dedupe), "summaries": dict(summaries)}
+    account_summaries = data.get("account_summaries")
+    state = {"dedupe": dict(dedupe), "summaries": dict(summaries)}
+    if isinstance(account_summaries, dict):
+        state["account_summaries"] = dict(account_summaries)
+    return state
 
 
 def _prune_state(state, today):
@@ -310,6 +310,85 @@ def _save_state(path, state):
             pass
 
 
+def _account_window_closed_message(account, day, outcomes):
+    text_date = day.isoformat()
+    lines = [f"账号：{_account_name(account)}", f"计划日期：{text_date}"]
+    if outcomes is None:
+        lines.append("未提供结果统计。")
+    else:
+        labels = (
+            ("accepted", "平台已受理"),
+            ("rejected", "平台已拒绝"),
+            ("unknown", "结果未知"),
+            ("not_sent", "未发送"),
+        )
+        if not isinstance(outcomes, dict):
+            raise TypeError("outcomes must be a dict of aggregate counts")
+        counts = [outcomes.get(status, 0) for status, _ in labels]
+        if any(type(count) is not int or count < 0 for count in counts):
+            raise ValueError("outcome counts must be nonnegative integers")
+        counted = sum(counts)
+        total = outcomes.get("total", counted)
+        if type(total) is not int or total < counted:
+            raise ValueError("outcome total must be an integer at least as large as the bucket sum")
+        lines.append(f"目标总数：{total} 个")
+        for (_, label), count in zip(labels, counts):
+            lines.append(f"{label}：{count} 个")
+        if total > counted:
+            lines.append(f"另有 {total - counted} 个目标未归入上述状态。")
+        lines.append("平台受理不代表消息已送达，也不代表续火花成功。")
+    return notify.make_message(
+        "账号发送窗口截止汇总", "\n".join(lines), event="account_window_closed", date=text_date
+    )
+
+
+def notify_account_window_closed(config, account, *, schedule_tz, day, now=None, state_path=None, outcomes=None):
+    """Notify once for ``account['account_ref']`` and its scheduled local date.
+
+    The caller decides when that window has closed. The explicit ``day`` (a
+    date, not a datetime) identifies the window even if the call is delayed.
+    ``outcomes`` contains this account's nonnegative integer bucket counts;
+    omitted buckets are zero, and ``None`` means there are no supplied counts.
+    True means a new channel dispatch was attempted, not that any channel
+    reported delivery. Skips and internal errors return False.
+    """
+    try:
+        channels_config = dict((config or {}).get("notifications") or {})
+        if not notify.enabled_channel_names(channels_config):
+            return False
+        account_ref = str(account.get("account_ref") or "").strip()
+        if not account_ref:
+            return False
+        if not isinstance(day, date) or isinstance(day, datetime):
+            raise TypeError("day must be the window's local date")
+        stamp = now if now is not None else datetime.now(schedule_tz)
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=schedule_tz)
+        now_iso = stamp.astimezone(timezone.utc).isoformat(timespec="seconds")
+        message = _account_window_closed_message(account, day, outcomes)
+        key = f"{day.isoformat()}|{account_ref}"
+        path = Path(state_path) if state_path is not None else NOTIFY_STATE_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(f"{path}.lock", timeout=30):
+            state = _load_state(path)
+            # Explicit dates may be replayed, including well after midnight.
+            # Leave close keys outside the legacy current-day pruning policy.
+            history = state.setdefault("account_summaries", {})
+            if key in history:
+                return False
+            history[key] = now_iso
+            _save_state(path, state)
+        # Reserve before the channel attempt, matching the legacy hooks.
+        notify.send_message(message, channels_config)
+        return True
+    except Exception as exc:
+        logger.warning(
+            "account window close notification skipped: %s",
+            notify.redact_text(f"{type(exc).__name__}: {exc}"),
+        )
+        return False
+
+
 def notify_run_finished(
     run_id,
     run_status,
@@ -322,11 +401,13 @@ def notify_run_finished(
     fallback_run=False,
     now=None,
     state_path=None,
+    legacy_summary=True,
 ):
     """Post-run hook. Swallows every error: notifications never change run results.
 
     ``send_window`` must be the output of tasks._normalize_send_window (invalid
-    windows are already disabled there).
+    windows are already disabled there). Set ``legacy_summary=False`` when
+    the scheduler handles the window closes; only real-time notices are sent.
     """
     try:
         return _notify_run_finished(
@@ -339,6 +420,7 @@ def notify_run_finished(
             fallback_run=fallback_run,
             now=now,
             state_path=state_path,
+            legacy_summary=legacy_summary,
         )
     except Exception as exc:
         logger.warning(
@@ -350,7 +432,8 @@ def notify_run_finished(
 
 
 def _notify_run_finished(
-    run_status, config, users, *, schedule_tz, send_window, manual_run, fallback_run, now, state_path
+    run_status, config, users, *, schedule_tz, send_window, manual_run, fallback_run, now, state_path,
+    legacy_summary=True,
 ):
     if str(run_status or "") in SKIPPED_STATUSES:
         return None
@@ -369,15 +452,16 @@ def _notify_run_finished(
     now_iso = now.isoformat(timespec="seconds")
 
     window_enabled = bool(send_window.get("enabled"))
-    # The fallback run is the end-of-window point; with the window disabled the
-    # single scheduled run is. Manual runs that are not the fallback never reach it.
-    final = bool(fallback_run or (not manual_run and not window_enabled))
-    from core import recovery_queue
-    recovering = recovery_queue.enabled(config)
-    if recovering:
-        # Ending the normal window does not end the recovery day. The 23:50
-        # local-only close task may summarize, but never submits a message.
-        final = bool(not manual_run and (local_now.hour, local_now.minute) >= (23, 50))
+    final = recovering = False
+    if legacy_summary:
+        # The fallback run is the end-of-window point; with the window disabled
+        # the single scheduled run is. Plain manual runs never reach it.
+        final = bool(fallback_run or (not manual_run and not window_enabled))
+        from core import recovery_queue
+        recovering = recovery_queue.enabled(config)
+        if recovering:
+            # The legacy 23:50 close task may summarize, but never submits a message.
+            final = bool(not manual_run and (local_now.hour, local_now.minute) >= (23, 50))
 
     failure_message = None
     summary_message = None
@@ -386,6 +470,20 @@ def _notify_run_finished(
         _prune_state(state, today)
         rows = _target_rows(enabled_users, now, today, schedule_tz, final=final)
         entries = _failure_entries(enabled_users, rows, today, schedule_tz)
+        if not legacy_summary:
+            from core.unified_ledger import classify_account_fault
+            existing_keys = {entry['key'] for entry in entries}
+            for account in enabled_users:
+                failure = account.get('account_failure') or {}
+                category = failure.get('category')
+                if (not classify_account_fault(category)
+                        or _as_local_date(failure.get('lastAttemptAt'), schedule_tz) != today):
+                    continue
+                key = f"{today.isoformat()}|{_account_key(account)}|-|{category}"
+                if key not in existing_keys:
+                    entries.append({'key': key, 'account': _account_name(account), 'target': '',
+                                    'category': category, 'batch_count': len(failure.get('affectedTargets') or [])})
+                    existing_keys.add(key)
         if str(run_status or "") == "failed":
             entries.append(
                 {
@@ -404,7 +502,7 @@ def _notify_run_finished(
             failure_message = _failure_message(new_entries, local_now)
 
         today_key = today.isoformat()
-        if rows and today_key not in state["summaries"]:
+        if legacy_summary and rows and today_key not in state["summaries"]:
             all_confirmed = all(row["confirmed"] for row in rows)
             # All-confirmed may fire on scheduled runs and the fallback run, never on
             # a plain manual run. The final point always sends.

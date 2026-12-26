@@ -145,14 +145,32 @@ def _coerce_uid(value):
     return value if all(ch.isalnum() or ch in "_-" for ch in value) else ""
 
 
-def parse_user_detail_payload(payload):
-    """Parse a ``user_detail`` response body.
+def _bucket_key(value):
+    k = _key(value)
+    return k if k else ('raw:' + str(value or '').replace('\r', ' ').replace('\n', ' '))
 
-    Returns ``(entries, error)``. ``entries`` is ``[{"uid", "nickname",
-    "secUid"}]`` deduplicated by uid (a later item wins). Items with a missing
-    or mistyped uid / nickname are skipped. When the body as a whole cannot be
-    used, ``entries`` is empty and ``error`` names the reason.
-    """
+
+def _clean_raw_nick(value):
+    return str(value or '').replace('\r', ' ').replace('\n', ' ').strip()
+
+
+def _entry_nickname(value):
+    raw = _clean_raw_nick(value)
+    return _name(raw) or raw
+
+
+def _extract_remark(item, user):
+    for container in (item, user):
+        if not isinstance(container, dict):
+            continue
+        for key in ('remark_name', 'remarkName', 'remark', 'friend_remark', 'friendRemark'):
+            v = container.get(key)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    return ''
+
+def parse_user_detail_payload(payload):
+    """Parse a ``user_detail`` response body into uid entries (keeps special names)."""
     if isinstance(payload, (bytes, bytearray)):
         try:
             payload = bytes(payload).decode("utf-8")
@@ -179,21 +197,58 @@ def parse_user_detail_payload(payload):
         user = item.get("user")
         if not uid or not isinstance(user, dict):
             continue
-        nickname = user.get("nickname")
-        if not isinstance(nickname, str) or not _name(nickname):
+        raw_nick = user.get("nickname")
+        nickname = _entry_nickname(raw_nick)
+        if not isinstance(raw_nick, str) or not nickname:
             continue
         sec_uid = user.get("SecretUseId")
         if not isinstance(sec_uid, str):
             sec_uid = ""
-        merged.pop(uid, None)
-        merged[uid] = {
+        record = {
             "uid": uid,
-            "nickname": _name(nickname),
+            "nickname": nickname,
             "secUid": sec_uid.strip(),
         }
+        remark = _extract_remark(item, user)
+        if remark:
+            record["remark"] = remark
+        merged.pop(uid, None)
+        merged[uid] = record
     if user_list and not merged:
         return [], "no_usable_user_entries"
     return list(merged.values()), ""
+
+
+def combine_scan_entries(profiles, rows, account):
+    """Keep the saved UID namespace for opaque aliases. Reject contradictory evidence."""
+    if not rows:
+        return profiles
+    aliases = {}
+    for uid, item in (account.get(FRIEND_UIDS_KEY) or {}).items():
+        if isinstance(item, dict) and uid == item.get("secUid") and not uid.isdigit():
+            aliases[uid] = uid
+    for item in (account.get(BINDINGS_KEY) or {}).values():
+        uid = str(item.get("uid") or "")
+        if uid == item.get("secUid") and not uid.isdigit():
+            aliases[uid] = uid
+    for item in profiles:
+        if item["uid"] == item.get("secUid") and not item["uid"].isdigit():
+            aliases[item["uid"]] = item["uid"]
+    by_uid, by_sec = {}, {}
+    for entry in [*profiles, *rows]:
+        uid, sec = entry["uid"], entry.get("secUid", "")
+        if sec and sec in aliases and uid.isdigit():
+            uid = aliases[sec]
+        previous = by_uid.get(uid)
+        if previous and (_key(previous["nickname"]) != _key(entry["nickname"])
+                         or (sec and previous.get("secUid") and previous["secUid"] != sec)):
+            raise ValueError("好友身份信息冲突，请重新刷新好友列表")
+        if sec:
+            if by_sec.setdefault(sec, uid) != uid:
+                raise ValueError("好友安全标识冲突，请重新刷新好友列表")
+        if not previous or sec:
+            by_uid[uid] = dict(entry, uid=uid)
+    return list(by_uid.values())
 
 
 def merge_uid_entries(*batches):
@@ -204,15 +259,19 @@ def merge_uid_entries(*batches):
             if not isinstance(entry, dict):
                 continue
             uid = _coerce_uid(entry.get("uid"))
-            nickname = _name(entry.get("nickname"))
+            nickname = _entry_nickname(entry.get("nickname"))
             if not uid or not nickname:
                 continue
             previous = merged.pop(uid, {})
-            merged[uid] = {
+            record = {
                 "uid": uid,
                 "nickname": nickname,
                 "secUid": str(entry.get("secUid") or previous.get("secUid") or "").strip(),
             }
+            remark = str(entry.get("remark") or previous.get("remark") or "").strip()
+            if remark:
+                record["remark"] = remark
+            merged[uid] = record
     return list(merged.values())
 
 
@@ -518,6 +577,8 @@ def merge_friend_uids(account, entries, now):
         if previous and previous != entry["nickname"]:
             record["previousNickname"] = previous
         record["nickname"] = entry["nickname"]
+        if entry.get("remark"):
+            record["remark"] = str(entry["remark"]).strip()
         if entry.get("secUid"):
             record["secUid"] = entry["secUid"]
         record["lastSeenAt"] = seen_at
@@ -552,13 +613,13 @@ def apply_uid_keys_to_friend_index(account, entries):
         return False
     by_name = {}
     for entry in entries:
-        by_name.setdefault(_key(entry["nickname"]), []).append(entry)
-    current_name_of_uid = {entry["uid"]: _key(entry["nickname"]) for entry in entries}
+        by_name.setdefault(_bucket_key(entry["nickname"]), []).append(entry)
+    current_name_of_uid = {entry["uid"]: _bucket_key(entry["nickname"]) for entry in entries}
     changed = False
     for index_name, record in list(friend_index.items()):
         if not isinstance(record, dict):
             continue
-        record_key = _key(index_name) or _key(record.get("visibleName"))
+        record_key = _bucket_key(index_name or record.get("visibleName"))
         owners = by_name.get(record_key) or []
         if len(owners) == 1:
             owner = owners[0]
@@ -609,7 +670,8 @@ def _set_binding(account, target_name, uid, sec_uid, *, source, now, extra=None)
     bindings = _dict_field(account, BINDINGS_KEY)
     wanted = _key(target_name)
     for existing in list(bindings):
-        if _key(existing) == wanted:
+        same = (_key(existing) == wanted) if wanted else (str(existing) == str(target_name))
+        if same:
             bindings.pop(existing, None)
     record = {
         "uid": uid,
@@ -619,7 +681,8 @@ def _set_binding(account, target_name, uid, sec_uid, *, source, now, extra=None)
     }
     if extra:
         record.update(extra)
-    bindings[_name(target_name)] = record
+    store_key = _name(target_name) or str(target_name)
+    bindings[store_key] = record
     return record
 
 
@@ -629,7 +692,8 @@ def _pop_binding(account, target_name):
         return None
     wanted = _key(target_name)
     for existing in list(bindings):
-        if _key(existing) == wanted:
+        same = (_key(existing) == wanted) if wanted else (str(existing) == str(target_name))
+        if same:
             return bindings.pop(existing)
     return None
 
@@ -638,15 +702,15 @@ def bind_target(account, target_name, uid, sec_uid="", *, source, now=None):
     """Bind ``target_name`` to a friend uid and move its ledger to that identity."""
     now = streak_state._now(now)
     uid = _coerce_uid(uid)
-    if not uid or not _name(target_name):
+    if not uid or not str(target_name or ""):
         return None
     if not sec_uid:
         sec_uid = str(((account.get(FRIEND_UIDS_KEY) or {}).get(uid) or {}).get("secUid") or "")
     record = _set_binding(account, target_name, uid, sec_uid, source=source, now=now)
-    streak_state.resolve_target_ref(account, _name(target_name))
+    streak_state.resolve_target_ref(account, target_name)
     logger.info(
         "Bound target %s of %s to friend uid %s source=%s",
-        _name(target_name),
+        _name(target_name) or '特殊昵称',
         account.get("username", "unknown"),
         mask_uid(uid),
         source,
@@ -655,10 +719,12 @@ def bind_target(account, target_name, uid, sec_uid="", *, source, now=None):
 
 
 def uids_for_nickname(account, nickname):
-    wanted = _key(nickname)
+    wanted = _bucket_key(nickname)
     matches = []
     for uid, record in (account.get(FRIEND_UIDS_KEY) or {}).items():
-        if isinstance(record, dict) and _key(record.get("nickname")) == wanted:
+        if not isinstance(record, dict):
+            continue
+        if _bucket_key(record.get("nickname")) == wanted or (record.get("remark") and _bucket_key(record.get("remark")) == wanted):
             matches.append((str(uid), str(record.get("secUid") or "")))
     return matches
 
@@ -670,8 +736,8 @@ def _is_group_target_name(name):
 def _target_names(account):
     names = []
     for target in account.get("targets") or []:
-        name = _name(_target_display(target))
-        if name:
+        name = str(_target_display(target) if isinstance(target, dict) else (target or ""))
+        if name and name not in names:
             names.append(name)
     return names
 
@@ -684,6 +750,32 @@ def _target_display(target):
                 return value
         return ""
     return str(target or "")
+
+
+def binding_summary(account):
+    """Report friend identity readiness independently of session health and groups."""
+    targets = [name for name in _target_names(account) if not _is_group_target_name(name)]
+    pending = []
+    reasons = (account.get(META_KEY) or {}).get("unbound") or {}
+    for name in targets:
+        binding = target_binding(account, name) or {}
+        if binding.get("uid") and binding.get("secUid"):
+            continue
+        if reasons.get(name) == "ambiguous_nickname":
+            reason = "存在同名好友"
+        elif binding.get("uid"):
+            reason = "缺少安全标识"
+        else:
+            reason = "未获取好友 UID"
+        pending.append(f"{name}（{reason}）")
+    total = len(targets)
+    text = f"好友身份已绑定 {total - len(pending)}/{total}" if total else ""
+    if pending:
+        text += " · 暂不能发送给 " + "、".join(pending[:3])
+        if len(pending) > 3:
+            text += f" 等 {len(pending)} 人"
+        text += "。请刷新好友列表并核对身份。"
+    return {"text": text, "pending": len(pending), "total": total}
 
 
 def apply_web_target_selection(account, previous_targets, now=None):
@@ -926,7 +1018,7 @@ def _uid_data_trust(entries, scan_complete, scanned_keys):
         return False, "no_uid_data"
     if not scan_complete:
         return False, "scan_incomplete"
-    known = {_key(entry["nickname"]) for entry in entries}
+    known = {_bucket_key(entry["nickname"]) for entry in entries}
     unmatched = [key for key in scanned_keys if key not in known]
     if unmatched:
         return False, f"uid_data_mismatch:{len(unmatched)}_names_without_uid"
@@ -966,8 +1058,10 @@ def reconcile_targets(
     by_uid = {entry["uid"]: entry for entry in entries}
     by_name = {}
     for entry in entries:
-        by_name.setdefault(_key(entry["nickname"]), []).append(entry)
-    scanned_keys = {_key(name) for name in scanned_names or [] if _key(name)}
+        by_name.setdefault(_bucket_key(entry["nickname"]), []).append(entry)
+        if entry.get("remark") and _bucket_key(entry["remark"]) != _bucket_key(entry["nickname"]):
+            by_name.setdefault(_bucket_key(entry["remark"]), []).append(entry)
+    scanned_keys = {_bucket_key(name) for name in scanned_names or [] if str(name or '')}
     trusted, trust_reason = _uid_data_trust(entries, scan_complete, scanned_keys)
 
     changed = False
@@ -993,8 +1087,9 @@ def reconcile_targets(
             # report every group as a missing friend.
             continue
         key = _key(name)
+        bkey = _bucket_key(name)
         binding = target_binding(account, name)
-        current_owners = by_name.get(key) or []
+        current_owners = by_name.get(bkey) or []
         historical_owners = uids_for_nickname(account, name)
         auto_binding_ambiguous = bool(
             binding
@@ -1018,15 +1113,15 @@ def reconcile_targets(
             "autoBound": False,
         }
         if not binding:
-            owners = by_name.get(key) or []
+            owners = by_name.get(bkey) or []
             if (
                 not auto_binding_ambiguous
                 and len(owners) == 1
                 and trusted
                 and len(current_owners) == 1
                 and len(historical_owners) == 1
-                and key in scanned_keys
-                and key in scanned_keys
+                and bkey in scanned_keys
+                and bkey in scanned_keys
             ):
                 owner = owners[0]
                 bind_target(account, name, owner["uid"], owner.get("secUid"), source="auto", now=now)
@@ -1060,7 +1155,7 @@ def reconcile_targets(
                     target_name=name,
                     reason="nickname_not_in_friend_list",
                 )
-            elif scan_complete or key in scanned_keys or owners:
+            elif scan_complete or bkey in scanned_keys or owners:
                 result.update(status=STATUS_UNBOUND, reason=reason)
                 unbound_reasons[name] = reason
             else:
@@ -1098,7 +1193,7 @@ def reconcile_targets(
                     category=EVENT_AMBIGUOUS, target_name=name, uid=uid,
                     old_name=name, new_name=entry["nickname"], reason=reason,
                 )
-            elif key in scanned_keys:
+            elif bkey in scanned_keys:
                 reason = "rename_old_name_still_visible"
                 result.update(status=STATUS_UNCHECKED, reason=reason)
                 add_event(
@@ -1151,7 +1246,7 @@ def reconcile_targets(
             continue
 
         if not scan_complete:
-            if key in scanned_keys:
+            if bkey in scanned_keys:
                 result["status"] = STATUS_FOUND
                 result["degraded"] = True
                 result["reason"] = "matched_by_nickname"
@@ -1167,7 +1262,7 @@ def reconcile_targets(
             )
         else:
             result["degraded"] = True
-            if key in scanned_keys:
+            if bkey in scanned_keys:
                 result.update(status=STATUS_FOUND, reason=f"degraded:{trust_reason}")
             else:
                 result.update(status=STATUS_MISSING, reason=f"degraded:{trust_reason}")
@@ -1214,6 +1309,7 @@ def reconcile_targets(
         "renamed": renames,
         "events": new_events,
         "targetsAfter": list(_target_names(account)),
+        "bindings": binding_summary(account),
     }
 
 

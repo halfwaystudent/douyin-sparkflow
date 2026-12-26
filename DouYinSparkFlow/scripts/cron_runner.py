@@ -1,3 +1,4 @@
+import asyncio
 import re
 import subprocess
 import sys
@@ -93,6 +94,8 @@ def field_matches(field, minimum, maximum, current, *, allow_sunday_alias=False)
 
 
 def line_should_run(line, now):
+    if "SPARKFLOW_TASK_MODE=patrol" in line:
+        return False, ""
     parts = line.split(maxsplit=5)
     if len(parts) < 6:
         return False, ""
@@ -122,29 +125,95 @@ def read_crontab(path):
     return lines
 
 
+def reap_cron_children(children):
+    """Reap our direct children; Compose init handles reparented descendants."""
+    for child in tuple(children):
+        if child.poll() is not None:
+            children.remove(child)
+
+
+def _process_idle(process):
+    return process is None or process.poll() is not None
+
+
+def _tick_receipt_rechecks(dispatcher, *, task_process=None, personal_process=None):
+    """Run one bounded read-only check only while both send lanes are idle."""
+    if not _process_idle(task_process) or not _process_idle(personal_process):
+        return None
+    return asyncio.run(dispatcher.tick())
+
+
 def run_loop(crontab_path):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from core.personal_dispatcher import PersonalDispatcher
-    personal = PersonalDispatcher()
+    from core.personal_streak import unified_schedule_enabled
+    from webui.ops import TASK_SCHEDULE_MARKERS
+    unified = unified_schedule_enabled()
+    if not unified:
+        from core.personal_dispatcher import PersonalDispatcher
+        personal = PersonalDispatcher()
+    worker = None
+    receipt_process = None
+    next_worker_start = 0.0
     crontab_path.parent.mkdir(parents=True, exist_ok=True)
     if migrate_legacy_crontab(crontab_path):
         print(f"[cron_runner] migrated legacy task commands in {crontab_path}", flush=True)
     last_minute_key = None
+    children = set()
     print(f"[cron_runner] watching {crontab_path}", flush=True)
     while True:
-        try:
-            personal.tick()
-        except Exception as exc:
-            print(f"[cron_runner] personal dispatch unavailable: {type(exc).__name__}", flush=True)
+        reap_cron_children(children)
+        if receipt_process is not None and receipt_process.poll() is not None:
+            receipt_process = None
+        if unified:
+            if worker is not None and worker.poll() is not None:
+                print(f'[cron_runner] unified worker exited rc={worker.returncode}', flush=True)
+                worker = None
+            if worker is None and time.monotonic() >= next_worker_start:
+                next_worker_start = time.monotonic() + 30
+                root = Path(__file__).resolve().parents[1]
+                try:
+                    worker = subprocess.Popen(['/bin/bash', str(root / 'scripts/run_scheduled_task.sh'), '--unified-scheduler'], cwd=root)
+                except OSError as exc:
+                    print(f'[cron_runner] unified worker unavailable: {type(exc).__name__}', flush=True)
+        else:
+            try:
+                personal.tick()
+            except Exception as exc:
+                print(f"[cron_runner] personal dispatch unavailable: {type(exc).__name__}", flush=True)
         now = datetime.now()
         minute_key = now.strftime("%Y-%m-%d %H:%M")
         if minute_key != last_minute_key:
             last_minute_key = minute_key
             for line in read_crontab(crontab_path):
+                if unified and any(marker in line for marker in TASK_SCHEDULE_MARKERS):
+                    continue  # no old timed patrol, global recovery, or fallback
                 matched, command = line_should_run(line, now)
                 if matched and command:
                     print(f"[cron_runner] {now.isoformat(timespec='seconds')} run: {command}", flush=True)
-                    subprocess.Popen(["/bin/bash", "-lc", command])
+                    children.add(subprocess.Popen(["/bin/bash", "-lc", command]))
+        # A recheck runs in a fresh one-shot process.  If Chromium teardown is
+        # unproven, process exit releases the account lock rather than poisoning
+        # this long-lived scheduler and blocking future sends.
+        task_process = None if unified else next(
+            (child for child in children if child.poll() is None), None
+        )
+        personal_process = None if unified else personal.process
+        if (
+            receipt_process is None
+            and _process_idle(task_process)
+            and _process_idle(personal_process)
+        ):
+            root = Path(__file__).resolve().parents[1]
+            try:
+                receipt_process = subprocess.Popen(
+                    [sys.executable, str(root / "scripts/receipt_recheck_job.py")],
+                    cwd=root,
+                )
+                children.add(receipt_process)
+            except OSError as exc:
+                # Rechecks are best-effort corroboration; faults here must never
+                # delay or terminate either sending scheduler.
+                print(f"[cron_runner] receipt recheck unavailable: {type(exc).__name__}", flush=True)
         time.sleep(15)
 
 

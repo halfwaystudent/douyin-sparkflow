@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import os
 import random
-from datetime import datetime, timedelta, timezone
+import re
+from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from core import streak_state
@@ -12,6 +13,11 @@ from utils.config import get_config
 CONFIG_KEY = "automaticRecovery"
 KEY = "automatic_recovery_queue"
 ACCOUNT_KEY = "automatic_recovery_account"
+_RETRY_ATTEMPTS = "automaticRetryAttempts"
+_BUDGET_EXHAUSTED = "automatic_retry_budget_exhausted"
+_DEADLINE_EXCEEDED = "automatic_retry_deadline_exceeded"
+_INVALID_POLICY = "automatic_retry_policy_invalid"
+_LOCAL_CUTOFF = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 _ACCOUNT_CATEGORIES = {"browser_stage_timeout", "friend_list_unavailable", "network_unavailable", "browser_page_unavailable"}
 
 
@@ -65,6 +71,59 @@ def allowed_now(now, day=None, config=None):
     return (local.hour, local.minute) >= (10, 0) and (local.hour, local.minute) < (23, 50)
 
 
+def _retry_attempts(row):
+    # Legacy sequence mixed initial/unsent claims with refusal retries; it
+    # cannot prove how many of either occurred. Count from the first new claim.
+    count = row.get(_RETRY_ATTEMPTS, 0)
+    sequence = row.get("sequence")
+    if type(count) is not int or type(sequence) is not int or not 0 <= count <= sequence:
+        return None
+    return count
+
+
+def _automatic_retry_block_reason(row, now, config, *, reserved=False):
+    policy = config[CONFIG_KEY]
+    cap = policy.get("refusalMaxAttempts")
+    raw_cutoff = policy.get("refusalDeadlineLocal")
+    attempts = _retry_attempts(row)
+    if (attempts is None or (cap is not None and (type(cap) is not int or cap < 0))
+            or (raw_cutoff is not None and (not isinstance(raw_cutoff, str)
+                                            or not _LOCAL_CUTOFF.fullmatch(raw_cutoff)))):
+        return _INVALID_POLICY
+    # The final allowed claim increments attempts to exactly the cap; its own
+    # Enter may proceed. An operator lowering the cap may still revoke it.
+    if cap is not None and (cap == 0 or attempts > cap or (attempts == cap and not reserved)):
+        return _BUDGET_EXHAUSTED
+    if raw_cutoff is not None:
+        context = _ctx(now)
+        due_at = _parse(row.get("nextAttemptAt"))
+        if context is None or due_at is None or row.get("day") != context[3]:
+            return _INVALID_POLICY
+        zone, _, local, _ = context
+        cutoff = datetime.combine(local.date(), time.fromisoformat(raw_cutoff), tzinfo=zone)
+        cutoff_utc = cutoff.astimezone(timezone.utc)
+        # Use an instant (first occurrence on a repeated clock hour): a clock
+        # rollback cannot reopen the window, or shorten a randomized cooldown.
+        if now.astimezone(timezone.utc) >= cutoff_utc or due_at.astimezone(timezone.utc) >= cutoff_utc:
+            return _DEADLINE_EXCEEDED
+    return None
+
+
+def get_automatic_retry_block_reason(record, now=None, *, config=None):
+    """Return a stable reason for a waiting refusal row, or None.
+
+    Optional automaticRecovery settings: refusalMaxAttempts (non-negative int)
+    and refusalDeadlineLocal (exclusive HH:MM in the recovery queue's timezone).
+    Absent/null settings preserve legacy behavior. Use a current target_entry.
+    """
+    if not isinstance(record, dict) or record.get("kind") != "refusal" or record.get("state") != "waiting":
+        return None
+    config = get_config(force_reload=True) if config is None else config
+    if not enabled(config):
+        return None
+    return _automatic_retry_block_reason(record, datetime.now(timezone.utc) if now is None else now, config)
+
+
 def _generation(account):
     value = account.get("login_generation", "") if isinstance(account, dict) else ""
     return value if isinstance(value, str) else None
@@ -100,7 +159,7 @@ def _valid_base(row, context, generation, now):
     if (source is None or next_at is None or next_at < source or source > now or
             source.astimezone(zone).date().isoformat() != row["day"] or
             not isinstance(refs, list) or not refs or any(not isinstance(x, str) or not x for x in refs) or
-            len(set(refs)) != len(refs) or type(seq) is not int or seq < 0 or
+            len(set(refs)) != len(refs) or _retry_attempts(row) is None or
             row.get("kind") not in {"refusal", "unsent"} or
             row.get("state") not in {"waiting", "claimed", "done"}):
         return None
@@ -249,6 +308,7 @@ def schedule_target(account, target, now, source_at, kind):
     next_at = source if kind == "unsent" else source + timedelta(minutes=random.randint(45, 90))
     row = {"day": context[3], "timezone": context[1], "generation": generation, "sourceAt": _iso(source),
            "nextAttemptAt": _iso(next_at), "kind": kind, "state": "waiting", "sequence": old.get("sequence", 0) if status == "current" else 0,
+           _RETRY_ATTEMPTS: _retry_attempts(old) if status == "current" else 0,
            "identityRefs": refs, "canonicalRef": canonical}
     if status == "current" and key != canonical:
         del bucket[key]
@@ -257,14 +317,22 @@ def schedule_target(account, target, now, source_at, kind):
 
 
 def due(account, target, now):
-    if not enabled() or not allowed_now(now):
+    if streak_state.platform_risk_active(account, now):
+        return False
+    config = get_config(force_reload=True)
+    if not enabled(config) or not allowed_now(now, config=config):
         return False
     status, _, row, *_ = _find(account, target, now)
-    return status == "current" and row["state"] == "waiting" and _parse(row["nextAttemptAt"]) <= now
+    return (status == "current" and row["state"] == "waiting"
+            and _parse(row["nextAttemptAt"]) <= now
+            and get_automatic_retry_block_reason(row, now, config=config) is None)
 
 
 def reserve(account, target, now, run_id, first=False):
-    if not enabled() or not allowed_now(now) or not isinstance(run_id, str) or not run_id:
+    if streak_state.platform_risk_active(account, now):
+        return None
+    config = get_config(force_reload=True)
+    if not enabled(config) or not allowed_now(now, config=config) or not isinstance(run_id, str) or not run_id:
         return None
     status, key, row, context, ident, generation = _find(account, target, now)
     if first and status not in {"missing", "stale"}:
@@ -273,21 +341,31 @@ def reserve(account, target, now, run_id, first=False):
         canonical, refs, _ = ident
         if status == "stale":
             del account.setdefault(KEY, {})[key]
-        row = {"day": context[3], "timezone": context[1], "generation": generation, "sourceAt": _iso(now), "nextAttemptAt": _iso(now), "kind": "unsent", "state": "waiting", "sequence": 0, "identityRefs": refs, "canonicalRef": canonical}
+        row = {"day": context[3], "timezone": context[1], "generation": generation, "sourceAt": _iso(now), "nextAttemptAt": _iso(now), "kind": "unsent", "state": "waiting", "sequence": 0, _RETRY_ATTEMPTS: 0, "identityRefs": refs, "canonicalRef": canonical}
         account.setdefault(KEY, {})[canonical] = row
-        key, status = canonical, "current"
-    if status != "current" or row["state"] != "waiting" or (not first and _parse(row["nextAttemptAt"]) > now):
+        status = "current"
+    if (status != "current" or row["state"] != "waiting" or (not first and _parse(row["nextAttemptAt"]) > now)
+            or get_automatic_retry_block_reason(row, now, config=config) is not None):
         return None
-    row.update({"state": "claimed", "claimedAt": _iso(now.astimezone(timezone.utc)), "runId": run_id, "sequence": row["sequence"] + 1})
+    row.update({"state": "claimed", "claimedAt": _iso(now.astimezone(timezone.utc)), "runId": run_id,
+                "sequence": row["sequence"] + 1,
+                _RETRY_ATTEMPTS: _retry_attempts(row) + (row["kind"] == "refusal")})
     canonical = ident[0]
     return {"canonicalRef": canonical, "runId": run_id, "sequence": row["sequence"], "day": row["day"], "generation": generation}
 
 
 def reservation_matches(account, target, now, run_id, token):
-    if not enabled() or not allowed_now(now) or not isinstance(token, dict) or not isinstance(run_id, str):
+    if streak_state.platform_risk_active(account, now):
+        return False
+    config = get_config(force_reload=True)
+    if not enabled(config) or not allowed_now(now, config=config) or not isinstance(token, dict) or not isinstance(run_id, str):
         return False
     status, _, row, _, ident, generation = _find(account, target, now)
-    return status == "current" and row["state"] == "claimed" and row.get("runId") == run_id and all((token.get("canonicalRef") == ident[0], token.get("runId") == run_id, token.get("sequence") == row["sequence"], token.get("day") == row["day"], token.get("generation") == generation))
+    if status != "current" or row["state"] != "claimed" or row.get("runId") != run_id:
+        return False
+    if row["kind"] == "refusal" and _automatic_retry_block_reason(row, now, config, reserved=True) is not None:
+        return False
+    return all((token.get("canonicalRef") == ident[0], token.get("runId") == run_id, token.get("sequence") == row["sequence"], token.get("day") == row["day"], token.get("generation") == generation))
 
 
 def finish_target(account, target, now):

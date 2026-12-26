@@ -1,4 +1,4 @@
-"""8610 automatic retries belong to final fallback, after normal targets."""
+"""8101 automatic retries belong to final fallback, after normal targets."""
 import asyncio
 import os
 import unittest
@@ -63,7 +63,7 @@ class RefusalFallbackPolicyTests(unittest.TestCase):
             with patch.dict(os.environ, {'SPARKFLOW_MANUAL_RUN': '1', 'SPARKFLOW_FALLBACK_PHASE': '1'}):
                 self.assertEqual(tasks._select_due_targets(user, WINDOW, end)[0], expected)
 
-    def test_protocol_configuration_routes_8610_to_reserved_browser_path(self):
+    def test_protocol_configuration_routes_8101_to_reserved_browser_path(self):
         user = account(); user['targets'].append('new-friend')
         with patch.object(tasks, 'datetime') as clock:
             clock.now.return_value = NOW.replace(hour=17)

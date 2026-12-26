@@ -1,9 +1,4 @@
-"""Daily account patrol: login state, identity and target presence, read-only.
-
-Before the send window opens, each enabled account's persistent browser session
-is opened on the creator chat page (the same profile/cookie policy the friend
-refresh uses), the login state is checked, the friend list is read in full and
-the targets are reconciled by friend uid (found / renamed / missing / unbound).
+"""Manual inspection of login, account identity and selected recipients.
 
 The patrol never opens a chat, never types or sends anything, never calls a
 protocol endpoint and never builds a request of its own: the friend uids and
@@ -31,6 +26,7 @@ from urllib.parse import urlparse
 
 from core import friend_identity, notifications, streak_state
 from core import identity as account_identity
+from core import session_check
 from core.browser import (
     account_profile_name,
     acquire_browser_account_lock,
@@ -95,7 +91,7 @@ CONCLUSION_LABELS = {
 }
 
 LOGIN_CATEGORY_LABELS = {
-    CATEGORY_LOGIN_REQUIRED: "登录已失效，需要重新扫码登录",
+    CATEGORY_LOGIN_REQUIRED: "登录已失效，需要重新登录",
     CATEGORY_IDENTITY_MISMATCH: "登录账号与这条账号记录不一致",
     CATEGORY_MISSING_COOKIES: "没有保存登录信息",
     CATEGORY_NETWORK_UNAVAILABLE: "网络不可用",
@@ -179,7 +175,10 @@ class LoginUidWatcher:
     @staticmethod
     def matches(url):
         try:
-            path = urlparse(str(url or "")).path
+            parsed = urlparse(str(url or ""))
+            if parsed.scheme != "https" or parsed.hostname != "creator.douyin.com" or parsed.port not in (None, 443):
+                return False
+            path = parsed.path
         except ValueError:
             return False
         return path.rstrip("/") == USER_TOKEN_PATH.rstrip("/")
@@ -438,8 +437,7 @@ async def _inspect_once(user, network_mode, profile_config):
             friends = FriendScanResult(friends)
         await uid_collector.drain(timeout=UID_DRAIN_TIMEOUT_SECONDS)
         await login_watch.drain(timeout=UID_DRAIN_TIMEOUT_SECONDS)
-        friends.uid_entries = uid_collector.entries()
-        friends.uid_summary = uid_collector.summary()
+        friends.finish_identities(uid_collector, user)
         groups, group_error = await _collect_patrol_groups(page, user)
         identity_state, _expected, _actual = _identity_verdict(user, login_watch.uid)
         if (
@@ -447,6 +445,7 @@ async def _inspect_once(user, network_mode, profile_config):
             and profile_config["refreshStoredCookiesAfterLogin"]
             and bool(friends.complete and list(friends))
             and identity_state == "verified"
+            and not session_check.has_conflict(user)
         ):
             # The passive login UID must match before this patrol can publish a
             # profile snapshot back to the account store.
@@ -615,7 +614,7 @@ async def _inspect_account(user, profile_config):
 
 
 def _identity_verdict(user, login_uid):
-    """(state, expected, actual) — never a failure when the uid is unknown."""
+    """A missing UID is inconclusive and cannot restore a paused session."""
     expected = account_identity.account_uid(user)
     if not expected:
         return "legacy", "", login_uid
@@ -665,6 +664,8 @@ def _write_friend_cache(user, friends, updated_at):
     def mutate(accounts):
         matched = streak_state.find_matching_account(accounts, user)
         if matched is None:
+            return None, False
+        if session_check.has_conflict(matched):
             return None, False
         matched["friends_cache"] = list(friends)
         matched["friends_cache_updated_at"] = updated_at
@@ -717,7 +718,15 @@ def _persist_patrol(user, record, login_failure=None):
         matched = streak_state.find_matching_account(accounts, user)
         if matched is None:
             return None, False
+        prior = matched.get(PATROL_KEY) or {}
+        if (prior.get("checkedAt") or "") > checked_at:
+            return None, False
         matched[PATROL_KEY] = dict(record)
+        if not record.get("skipped"):
+            category = login.get("category") or ("" if record.get("completed") else "incomplete")
+            if record.get("conclusion") == CONCLUSION_PROBLEMS:
+                category = "problems"
+            session_check.record_check(matched, "manual", category, checked_at)
         if login_failure is not None:
             matched[PATROL_LOGIN_FAILURE_KEY] = {
                 "category": login_failure["category"],
@@ -731,37 +740,8 @@ def _persist_patrol(user, record, login_failure=None):
                 "checkedAt": checked_at,
                 "source": HEALTH_SOURCE,
             }
-        elif login.get("ok") is True:
-            previous = dict(matched.pop(PATROL_LOGIN_FAILURE_KEY, None) or {})
-            # A proven-usable session resolves every flag an earlier check
-            # left behind. The most damaging one is pending_login_verification:
-            # it was set by a single failed background verify, and without a
-            # clear path the preflight kept reporting the account as
-            # login_verification_pending forever even though patrol had just
-            # proven the login is fine.
-            for flag in ("pending_login_verification", "login_required", "needs_relogin"):
-                matched.pop(flag, None)
-            health = dict(matched.get("account_health") or {})
-            # Only replace a verdict the patrol owns (or none at all): a send
-            # failure or a login check recorded elsewhere is not the patrol's to
-            # lift; the preflight keeps deciding on those. A preflight record
-            # that only repeated the patrol's own failure is the patrol's too.
-            if (
-                not health
-                or health.get("healthy") is not False
-                or health.get("source") == HEALTH_SOURCE
-                or (
-                    previous
-                    and str(health.get("category") or "") == str(previous.get("category") or "")
-                )
-            ):
-                matched["account_health"] = {
-                    "healthy": True,
-                    "category": "",
-                    "reason": "",
-                    "checkedAt": checked_at,
-                    "source": HEALTH_SOURCE,
-                }
+        elif login.get("identity") == "verified" and login.get("ok") and record.get("completed"):
+            session_check.resolve_login(matched, user, checked_at)
         return dict(matched), True
 
     return update_user_data(mutate, force_reload=True)
@@ -788,7 +768,7 @@ async def patrol_account(user, *, now=None, trigger="scheduled", lock_wait=None,
     if not list(user.get("cookies") or []):
         login_failure = {
             "category": CATEGORY_MISSING_COOKIES,
-            "reason": "账号没有保存登录信息，需要重新扫码登录",
+            "reason": "账号没有保存登录信息，需要重新登录",
         }
     elif browser_account_cleanup_blocked(user):
         record["skipped"] = True
@@ -850,7 +830,16 @@ async def patrol_account(user, *, now=None, trigger="scheduled", lock_wait=None,
     if inspection is not None:
         state, expected, actual = _identity_verdict(user, inspection.get("loginUid") or "")
         record["login"]["identity"] = state
-        if state == "mismatch":
+        if session_check.has_conflict(user):
+            state = record["login"]["identity"] = "conflict"
+        if state == "conflict":
+            record["reason"] = "账号存在身份冲突，请重新登录后核对。"
+            record["login"]["category"] = CATEGORY_IDENTITY_MISMATCH
+        elif state in {"unverified", "legacy"}:
+            record["reason"] = ("没有读取到登录账号 UID，已保留原有好友和暂停状态。" if state == "unverified"
+                                else "旧账号尚未绑定平台 UID，请重新登录。")
+            record["login"]["category"] = "identity_unverified"
+        elif state == "mismatch":
             login_failure = {
                 "category": CATEGORY_IDENTITY_MISMATCH,
                 "reason": (

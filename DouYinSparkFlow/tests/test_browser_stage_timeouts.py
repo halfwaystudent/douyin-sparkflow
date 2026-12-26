@@ -15,6 +15,7 @@ def flow(*, identity_guard=False):
             "cookies": [], "targets": ["first", "second", "third"]}
     page = Mock(goto=AsyncMock(), close=AsyncMock())
     context = Mock(new_page=AsyncMock(return_value=page), add_cookies=AsyncMock(),
+                   add_init_script=AsyncMock(), route=AsyncMock(), unroute=AsyncMock(),
                    cookies=AsyncMock(return_value=[]), close=AsyncMock())
     browser = Mock(new_context=AsyncMock(return_value=context), close=AsyncMock())
     playwright = Mock(stop=AsyncMock())
@@ -37,10 +38,7 @@ def flow(*, identity_guard=False):
                 "messageIntervalSecondsMax": 0}
 
     async def selected(*args, **kwargs):
-        # scroll_and_select_user passes targets positionally at args[3];
-        # scroll_and_select_group_targets passes them at args[2].
-        targets = args[3] if len(args) > 3 and isinstance(args[3], (list, tuple)) else args[2]
-        for target in targets:
+        for target in args[3]:
             editor['text'] = ''
             yield target
 
@@ -52,7 +50,11 @@ def flow(*, identity_guard=False):
                                  {"enabled": False}, {"maxScanSeconds": 1},
                                  "direct", run_id="offline-timeout", **kwargs)
 
+    from core import identity
+    user.update(platform_uid="12345678", identity_binding={"source":identity.IDENTITY_SOURCE})
+    context.cookies.return_value=[{"domain":"creator.douyin.com","name":"sessionid","path":"/","value":"synthetic"}]
     with ExitStack() as stack:
+        stack.enter_context(patch.object(identity, "fetch_trusted_identity", return_value={"uid": "12345678"}))
         stack.enter_context(patch.dict(tasks._BLOCKED_BROWSER_LOCKS, {}, clear=True))
         # The real profile helper reloads the durable row; use this test's store.
         from core import profile_cookies
@@ -70,9 +72,6 @@ def flow(*, identity_guard=False):
             "ensure_not_login_required": AsyncMock(),
             "_page_has_login_required_prompt": AsyncMock(return_value=(False, "")),
             "scroll_and_select_user": selected,
-            # Group targets take their own selection path; this fixture skips
-            # the DOM scan the same way as the friend path above.
-            "scroll_and_select_group_targets": selected,
             "locate_chat_input": AsyncMock(return_value=(chat, "input")),
             "snapshot_last_own_message": AsyncMock(return_value=None),
             "build_message": Mock(return_value="offline message"),
@@ -80,6 +79,14 @@ def flow(*, identity_guard=False):
             "_detect_send_failure_indicator": AsyncMock(return_value=""),
             "start_im_send_observer": AsyncMock(return_value=AsyncMock(return_value={"enabled": False})),
             "confirm_message_sent": AsyncMock(return_value=(True, "confirmed")),
+            "identity_security": Mock(
+                IdentitySecurityError=tasks.identity_security.IdentitySecurityError,
+                IdentitySecurityGate=Mock(return_value=Mock(
+                    install=AsyncMock(), refresh=AsyncMock(return_value={
+                        "tokenPresent": True, "deviceShape": "decimal", "aid": "2906"}),
+                    arm=Mock(), snapshot=Mock(return_value={}), close=AsyncMock(),
+                )),
+            ),
         }
         if not identity_guard:
             # These fixtures test timeout lifecycles, not DOM recipient checks.
@@ -89,6 +96,9 @@ def flow(*, identity_guard=False):
         for name, value in patches.items():
             stack.enter_context(patch.object(tasks, name, value))
         stack.enter_context(patch.object(tasks.friend_identity, "UserDetailCollector", return_value=collector))
+        stack.enter_context(patch.object(
+            tasks.send_diagnostics, "visible_ui_feedback", AsyncMock(return_value={})
+        ))
         # Avoid wall-clock waits without changing asyncio.wait deadline behavior.
         stack.enter_context(patch.object(tasks.asyncio, "sleep", no_sleep))
         yield user, page, context, browser, chat, release, run
@@ -149,6 +159,28 @@ def test_before_send_timeout_is_one_account_fault_then_cooldown(flow):
     assert not tasks._account_paused_by_failure_today(user, now + timedelta(hours=2))
     context.close.assert_awaited_once()
     release.assert_called_once()
+
+
+def test_identity_verification_challenge_is_zero_enter_one_refresh_and_account_pause(flow):
+    user, page, context, browser, chat, release, run = flow
+    challenge = tasks.identity_security.IdentitySecurityError(
+        "identity_verification_required", verification=True
+    )
+    gate = Mock(
+        install=AsyncMock(),
+        refresh=AsyncMock(side_effect=challenge),
+        arm=Mock(), snapshot=Mock(return_value={}), close=AsyncMock(),
+    )
+    with patch.object(tasks.identity_security, "IdentitySecurityGate", return_value=gate):
+        asyncio.run(run())
+    chat.press.assert_not_awaited()
+    gate.refresh.assert_awaited_once()
+    gate.arm.assert_not_called()
+    assert user["account_failure"]["category"] == "identity_verification_required"
+    assert user["account_failure"]["affectedTargets"] == user["targets"]
+    now = datetime.now(tasks._schedule_timezone())
+    assert not any(streak_state.attempt_in_progress(user, target, now) for target in user["targets"])
+    assert "identity_verification_required" in streak_state.LOGIN_FAILURE_CATEGORIES
 
 
 def test_whole_account_timeout_preserves_dispatched_and_confirmed_targets(flow):
@@ -353,12 +385,7 @@ def test_nested_login_timeout_drains_cancellation_resistant_probe():
         page.locator.return_value.first.count = AsyncMock(side_effect=stubborn)
         errors = []
         asyncio.get_running_loop().set_exception_handler(lambda loop, context: errors.append(context))
-        async def _legacy(_page, *args, **kwargs):
-            return False
-        with patch.object(tasks.im_ui, "is_saas_ui", new=_legacy), \
-                patch.object(tasks.im_ui, "wait_for_saas_ui", new=_legacy), \
-                patch.object(tasks, "BROWSER_STAGE_TIMEOUT_SECONDS", .01), \
-                patch.object(tasks, "BROWSER_LOGIN_CHECK_TIMEOUT_SECONDS", .01):
+        with patch.object(tasks, "BROWSER_LOGIN_CHECK_TIMEOUT_SECONDS", .01):
             with unittest.TestCase().assertRaises(tasks.BrowserStageTimeout):
                 await tasks._run_browser_stage("login_check", tasks.ensure_not_login_required(page, "synthetic", "offline"))
         await asyncio.sleep(0)
@@ -370,11 +397,8 @@ def test_nested_login_timeout_drains_cancellation_resistant_probe():
 def test_direct_last_message_read_is_bounded():
     async def exercise():
         page = Mock(evaluate=AsyncMock(side_effect=hangs))
-        async def _legacy(_page, *args, **kwargs):
-            return False
-        with patch.object(tasks.im_ui, "is_saas_ui", new=_legacy), \
-                patch.object(tasks.im_ui, "wait_for_saas_ui", new=_legacy), \
-                patch.object(tasks, "BROWSER_STAGE_TIMEOUT_SECONDS", .01):
+        page.locator.return_value.count = AsyncMock(return_value=0)
+        with patch.object(tasks, "BROWSER_STAGE_TIMEOUT_SECONDS", .01):
             with unittest.TestCase().assertRaises(tasks.BrowserStageTimeout):
                 await tasks.snapshot_last_own_message(page)
     # An outer watchdog makes the pre-fix test fail instead of waiting forever.

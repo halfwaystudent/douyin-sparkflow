@@ -21,6 +21,12 @@ class PersonalDispatcher:
                 return
             if code == 75:
                 finish_claim(self.job, busy=True)
+            elif code == 76 and self.job.get('account_ref'):
+                finish_claim(self.job, outcome='deferred_pre_send')
+            elif code == 77 and self.job.get('account_ref'):
+                finish_claim(self.job, outcome='partial')
+            elif code == 78 and self.job.get('account_ref'):
+                finish_claim(self.job, outcome='no_dispatchable_targets')
             elif code == 0:
                 finish_claim(self.job)
             else:
@@ -36,6 +42,7 @@ class PersonalDispatcher:
             environment.pop(key, None)
         environment.update(
             SPARKFLOW_PERSONAL_USER_ID=job["key"], SPARKFLOW_PERSONAL_REVISION=job["revision"],
+            SPARKFLOW_PERSONAL_ACCOUNT_REF=job.get('account_ref', ''),
             SPARKFLOW_PERSONAL_CLAIM=job["token"], SPARKFLOW_TRIGGER_LABEL="personal scheduled send",
         )
         script = Path(__file__).resolve().parents[1] / "scripts/personal_streak_job.py"

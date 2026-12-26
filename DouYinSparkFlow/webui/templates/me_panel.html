@@ -1,0 +1,39 @@
+{% extends 'base.html' %}
+{% block nav_key %}settings{% endblock %}
+{% block page_key %}me-panel{% endblock %}
+{% block title %}{{ panel_title }}{% endblock %}
+{% block crumb_title %}{{ panel_title }}{% endblock %}
+{% block page_title %}{{ panel_title }}{% endblock %}
+{% block page_sub %}<p class="page-sub">{{ panel_sub }}</p>{% endblock %}
+{% block content %}
+<div class="v4-stack me-single-panel" style="max-width:{{ panel_width|default(780) }}px">
+  {% for partial in panel_sections %}{% include partial %}{% endfor %}
+  {% if panel_links %}
+  <div class="v4-list me-panel-links">
+    {% for url, icon, label, hint in panel_links %}
+    <a class="v4-row clickable" href="{{ url }}">
+      <span class="v4-me-lead"><i data-lucide="{{ icon }}" aria-hidden="true"></i></span>
+      <span class="v4-row-copy"><b>{{ label }}</b>{% if hint %}<small>{{ hint }}</small>{% endif %}</span>
+      <span class="v4-row-end"><i data-lucide="chevron-right" class="v4-chev" aria-hidden="true"></i></span>
+    </a>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+  (function () {
+    var nextUrl = {{ request.url.path|tojson }};
+    document.querySelectorAll('form[method="post"]').forEach(function (form) {
+      if (!form.querySelector('input[name="next"]')) {
+        var input = document.createElement('input');
+        input.type = 'hidden';
+        input.name = 'next';
+        input.value = nextUrl;
+        form.appendChild(input);
+      }
+    });
+  })();
+</script>
+{% endblock %}

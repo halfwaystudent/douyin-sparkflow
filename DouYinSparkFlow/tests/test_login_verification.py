@@ -183,7 +183,12 @@ class VerificationShownOnPagesTests(unittest.TestCase):
     def test_pages_name_the_verification_state(self):
         templates = Path(app_module.TEMPLATES_DIR)
         accounts = (templates / "accounts.html").read_text(encoding="utf-8")
-        for label in ("登录态验证中", "登录态未能验证", "需重新登录"):
+        self.assertIn("session_view(account)", accounts)
+        self.assertEqual("登录态验证中", app_module.session_check.session_view({
+            "login_verification": {"state": "verifying"},
+            "cookies": [{"name": "sessionid", "value": "synthetic"}],
+        })["label"])
+        for label in ("登录态未能验证", "需重新登录"):
             self.assertIn(label, accounts)
         for name in ("dashboard.html", "send_console.html"):
             page = (templates / name).read_text(encoding="utf-8")

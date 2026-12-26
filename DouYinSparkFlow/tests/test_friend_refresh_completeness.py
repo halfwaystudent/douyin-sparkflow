@@ -303,12 +303,16 @@ class _StubPlaywright:
 
 
 class _StubContext:
+    async def route(self, pattern, handler):
+        pass
+
+    async def route_web_socket(self, pattern, handler):
+        pass
+
     def __init__(self, auth_cookies=True):
         self.added = []
         self._auth_cookies = auth_cookies
         self.closed = False
-        self.route = AsyncMock()
-        self.route_web_socket = AsyncMock()
 
     async def add_cookies(self, cookies):
         self.added.extend(cookies)

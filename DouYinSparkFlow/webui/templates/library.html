@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block nav_key %}library{% endblock %}
+{% block page_key %}library{% endblock %}
+{% block title %}通用模板{% endblock %}
+{% block page_title %}通用模板{% endblock %}
+{% block crumb_title %}通用模板{% endblock %}
+{% block page_sub %}<p class="page-sub">每行一条候选文案，复制到账号后可单独编辑。发布或下架不会修改已有计划。</p>{% endblock %}
+{% block topbar_actions %}<a class="button button-quiet" href="/preferences/streak#messages">账号发送模板</a>{% endblock %}
+{% block content %}
+<div class="v4-stack" style="max-width:780px">
+{% if is_admin %}
+<details class="v4-card" {% if not library %}open{% endif %}>
+  <summary style="font-size:15px;font-weight:600;color:var(--v3-label);cursor:pointer">发布新公共模板</summary>
+  <form method="post" action="/admin/templates" class="form-stack" data-confirm-title="发布到公共模板库" data-confirm="所有登录成员均可查看并复制这些消息。确认内容不含私人信息？" data-confirm-accept="确认发布">
+    <div style="margin-top:12px;display:grid;gap:12px">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label class="field">模板名称<input name="name" maxlength="40" required placeholder="例如 每日续火花"></label>
+    <label class="field">候选消息<textarea name="body" required maxlength="10020" rows="4" placeholder="每行一条，例如 [互动表情:续火花]"></textarea>
+    <small>每次选一条，最多 20 条，每条最多 500 字。支持文字、普通表情以及独占一行的 [互动表情:续火花]、[互动表情:比心]、[互动表情:在干嘛]。复制后 [API] 按普通文字处理。</small></label>
+    <div class="form-actions"><button class="button button-primary" type="submit">发布模板</button><a href="/settings#messages" class="button button-quiet">管理全局默认消息</a></div>
+    </div>
+  </form>
+</details>
+{% endif %}
+{% for item in library %}
+<section class="v4-card form-stack">
+  <h2 class="card-title"><i data-lucide="message-circle-heart"></i>{{ item.name }} · {{ item.lines|length }} 条候选</h2>
+  <ol class="sf-preview">{% for message in item.lines %}<li>{{ message }}</li>{% endfor %}</ol>
+  <div class="form-actions">
+    <a class="button button-soft" href="/preferences/streak?{{ {'library':item.key}|urlencode }}#messages">选择账号并复制</a>
+    {% if is_admin %}<form method="post" action="/admin/templates" data-confirm-title="下架模板" data-confirm="下架后成员不能再复制。已有副本不会改变。" data-confirm-accept="确认下架">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="remove"><input type="hidden" name="key" value="{{ item.key }}">
+      <button class="button button-quiet" type="submit">下架</button>
+    </form>{% endif %}
+  </div>
+</section>
+{% else %}<div class="empty-state">尚未发布公共模板。已有账号继续使用各自的消息设置。</div>{% endfor %}
+</div>
+{% endblock %}

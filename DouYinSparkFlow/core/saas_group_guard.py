@@ -20,6 +20,7 @@ Public API (async, Playwright):
 * ``select_row(row, bound_id)`` -> ``'clicked'`` or a reason string.
 * ``verify_open(page, chat_input, bound_id, *, expected_name=None)`` -> ``(bool, reason)``.
 * ``arm_enter(page, chat_input, bound_id)`` -> ``(bool, reason)``.
+* ``click_interactive_emoji(page, chat_input, bound_id, label)`` -> ``bool`` (requires the editor).
 * ``dispatch_was_allowed(page)`` -> ``bool`` (consumes the single shot).
 * ``disarm(page)`` -> ``None``.
 
@@ -264,7 +265,32 @@ const found = rowConversation(row);
 if(!found.committed || !found.conversation || typeof found.conversation !== 'object') return null;
 const c = found.conversation;
 const name = rowTitle(row);
-if (c.type === 1 || c.type === 3 || c.type === 4 || c.type === 17) return {type:c.type, name:name};
+if (c.type === 1) {
+  const result = {type:1, name};
+  // Reuse the sender's proof on this exact committed row, before it can
+  // be recycled by the virtual list. Never take the first participant.
+  if (!name || saasFriendConversation(row) !== c) return result;
+  const model = conversationIdentity(c), identity = read(row);
+  const uid = model.peer[0], sec = model.sec[0];
+  if (!consistent(model) || !consistent(identity) || !sec || !/^[1-9]\d{0,24}$/.test(uid || '') ||
+      identity.peer[0] !== uid || identity.sec[0] !== sec ||
+      (!model.thread.length && !model.conversation.length)) return result;
+  if (c.id && String(c.id).includes(':') && (!model.thread.length ||
+      model.thread[0].split(':').slice(2).filter(id => id === uid).length !== 1)) return result;
+  const links = c.firstPageParticipant;
+  const members = Array.isArray(links) ? links : links?.participants;
+  if (Array.isArray(members)) {
+    for (const member of members) {
+      for (const value of [member?.sec_uid, member?.secUid]) {
+        if (value && (String(member.user_id) === uid) !== (value === sec)) return result;
+      }
+    }
+  }
+  result.uid = uid;
+  result.secUid = sec;
+  return result;
+}
+if (c.type === 3 || c.type === 4 || c.type === 17) return {type:c.type, name:name};
 if (c.type === 2) {
   if (typeof c.shortId !== 'string' || !/^[0-9]{10,25}$/.test(c.shortId)) return null;
   return {type:2, name:name, conversationId:c.shortId};
@@ -314,7 +340,7 @@ async def read_row_metadata(row):
 
     * committed known type (1 ONE_TO_ONE, 3 LIVE, 4 BROADCAST, 17
       AI_DOUBLE — verified in the public bundle's ``ConversationType``
-      enum) -> ``{'type': <n>, 'name': name}`` with no conversation id;
+      enum) -> ``{'type': <n>, 'name': name}`` with no conversation id. Proven one-to-one rows also carry uid and secUid;
     * committed ``type === 2`` GROUP_CHAT with a valid numeric ``shortId`` ->
       ``{'type': 2, 'name': name, 'conversationId': shortId}``;
     * anything else — unknown/missing type (e.g. 999), uncommitted or
@@ -332,6 +358,8 @@ async def read_row_metadata(row):
         return None
     name = result['name']
     kind = result.get('type')
+    if kind == 1 and result.get('uid') and result.get('secUid'):
+        return {'type': 1, 'name': name, 'uid': result['uid'], 'secUid': result['secUid']}
     if kind in (1, 3, 4, 17):
         return {'type': kind, 'name': name}
     if kind == 2:
@@ -428,6 +456,33 @@ async def arm_enter(page, chat_input, bound_id):
     if not isinstance(result, dict):
         return False, 'group_arm_unavailable'
     return result.get('ok') is True, str(result.get('reason') or '')
+
+
+async def click_interactive_emoji(page, chat_input, bound_id, label):
+    """Click one exact visible native emoji item in the bound SaaS group pane.
+
+    True records the DOM click, not delivery. No Enter guard is armed or consumed.
+    """
+    from core.interactive_emoji import CLICK_EXACT_ITEM_JS
+
+    if chat_input is None or not isinstance(label, str) or not label:
+        return False
+    try:
+        anchor = await _anchor_handle(chat_input)
+        if anchor is None:
+            return False
+        # Resolving a handle is not proof. The existing synchronous group
+        # check revalidates it and the entire pane immediately before clicking.
+        script = "({boundId, anchor, label})=>{" + _COMMON + _ROW_CONVERSATION + _GROUP_OPEN_CHECK + r"""
+        const result = groupOpenCheck({boundId, input: anchor, requireInput: true});
+        if (result.ok !== true) return false;
+        const input = result.input;
+        """ + CLICK_EXACT_ITEM_JS + "\n}"
+        return await page.evaluate(script, {
+            'boundId': str(bound_id or ''), 'anchor': anchor, 'label': label,
+        }) is True
+    except Exception:
+        return False
 
 
 async def dispatch_was_allowed(page):

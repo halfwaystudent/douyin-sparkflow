@@ -1,0 +1,38 @@
+<section class="card settings-section" id="schedule">
+      {% set window_state = schedule_window_state() %}
+      <div class="card-head">
+        <div>
+          <h2><i data-lucide="calendar-clock"></i>{{ '默认发送时段' if window_state.unified else '发送窗口' }}</h2>
+          <p>当前：{{ ops.daily_schedule or "未配置" }}{% if window_state.unified %} · {{ ops.schedule.nextTriggerDisplay }}{% else %} · 下一轮 {{ ops.schedule.nextTriggerDisplay or "-" }}{% endif %}</p>
+        </div>
+      </div>
+      {% if window_state.inside %}
+      <p class="notice-inline warning" style="margin-bottom: 16px">
+        <i data-lucide="triangle-alert"></i>
+        <span>现在是发送窗口 {{ window_state.label }} 内（到 {{ "%02d"|format(window_state.endHour) }}:00 结束），窗口配置在此期间不可修改；窗口结束后再改即可。</span>
+      </p>
+      {% endif %}
+      <form method="post" action="/ops/schedule" class="form-stack" data-schedule-preview-url="/ops/schedule/preview">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label class="field">
+          {% if window_state.unified %}
+          <span>仅用于继承全局时段的账号</span>
+          <input type="text" name="daily_schedule" value="{{ ops.daily_schedule }}" placeholder="10:00-17:00 或 00:00-24:00">
+          <small>全天填 <code>00:00-24:00</code>；留空关闭默认时段，不影响自定义时段的账号。</small>
+          {% else %}
+          <span>自动发送窗口（触发间隔固定 20 分钟），例如 10:00-18:00</span>
+          <input type="text" name="daily_schedule" value="{{ ops.daily_schedule }}" placeholder="10:00-18:00/20m 或单个 10:00">
+          <small>只填 <code>HH:MM</code> 表示每天一次的固定时间；窗口模式的起止必须是整点。</small>
+          {% endif %}
+        </label>
+        <div class="form-actions">
+          <button class="button button-quiet" type="button" data-schedule-preview>
+            <i data-lucide="eye"></i><span>预览效果</span>
+          </button>
+          <button class="button button-primary" type="submit">
+            <i data-lucide="check"></i><span>更新发送窗口</span>
+          </button>
+        </div>
+        <div class="schedule-preview" data-schedule-preview-result hidden></div>
+      </form>
+    </section>

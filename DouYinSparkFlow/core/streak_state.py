@@ -1,4 +1,5 @@
 from __future__ import annotations
+import contextvars
 
 import json
 import os
@@ -7,6 +8,8 @@ import tempfile
 import unicodedata
 from urllib.parse import parse_qs, urlparse
 from copy import deepcopy
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -44,6 +47,7 @@ TERMINAL_FAILURE_CATEGORIES = {
     # No stored identity for this target: retrying today cannot fix a binding.
     "friend_binding_unavailable",
     "friend_binding_incomplete",
+    "interactive_emoji_unavailable",
 }
 
 LOGIN_FAILURE_CATEGORIES = {
@@ -51,6 +55,7 @@ LOGIN_FAILURE_CATEGORIES = {
     "protocol_login_required",
     "account_identity_mismatch",
     "browser_login_required",
+    "identity_verification_required",
 }
 
 AUTH_COOKIE_NAMES = {
@@ -393,23 +398,51 @@ def target_keys_match(account, left, right):
 
 def target_uid_binding(account, target_name):
     """The friend-uid binding of a target (see core.friend_identity), or {}."""
-    bindings = account.get(TARGET_UID_BINDINGS_KEY) if isinstance(account, dict) else None
-    if not isinstance(bindings, dict) or not bindings:
+    if not isinstance(account, dict):
         return {}
-    wanted = _normalize_key(target_name)
-    if not wanted:
-        return {}
-    for name, binding in bindings.items():
-        if (
-            isinstance(binding, dict)
-            and _normalize_key(name) == wanted
-            and str(binding.get("uid") or "").strip()
-        ):
-            return dict(binding)
+    bindings = account.get(TARGET_UID_BINDINGS_KEY)
+    raw = str(target_name or "")
+    if isinstance(bindings, dict) and bindings:
+        direct = bindings.get(raw)
+        if isinstance(direct, dict) and str(direct.get("uid") or "").strip():
+            return dict(direct)
+        norm_name = normalize_target_name(raw)
+        if norm_name and isinstance(bindings.get(norm_name), dict) and str(bindings[norm_name].get("uid") or "").strip():
+            return dict(bindings[norm_name])
+        wanted = _normalize_key(raw)
+        if wanted:
+            for name, binding in bindings.items():
+                if (
+                    isinstance(binding, dict)
+                    and _normalize_key(name) == wanted
+                    and str(binding.get("uid") or "").strip()
+                ):
+                    return dict(binding)
+    # Special zero-width/whitespace nicknames normalize to "": match exact raw
+    # nickname in friend_uids only when unique so targets never cross-bind.
+    if raw and not _normalize_key(raw):
+        matches = []
+        for uid, record in (account.get("friend_uids") or {}).items():
+            if isinstance(record, dict) and str(record.get("nickname") or "") == raw and str(uid or "").strip():
+                matches.append((str(uid), str(record.get("secUid") or "").strip()))
+        if len(matches) == 1:
+            return {"uid": matches[0][0], "secUid": matches[0][1]}
     return {}
 
 
 def resolve_target_ref(account, target_name):
+    raw_input = str(target_name or "")
+    if raw_input and not normalize_target_name(raw_input):
+        binding = target_uid_binding(account, raw_input)
+        if binding and binding.get("uid"):
+            candidate_refs = _refs_from_record({
+                "secUid": str(binding.get("secUid") or ""),
+                "peerUserId": str(binding.get("uid") or ""),
+            })
+            if candidate_refs:
+                ref = candidate_refs[0]
+                _upgrade_related_refs(account, ref, candidate_refs)
+                return ref
     target_name = normalize_target_name(target_name)
     if not target_name:
         return ""
@@ -576,10 +609,8 @@ def _preferred_history_entry(entries, tz=None):
     ]
     manual_resets = [
         entry
-        for entry in same_day_entries
-        if entry.get("resetAt")
-        and entry.get("needsVerification")
-        and str(entry.get("status") or "") in {"unconfirmed", STATE_SENT_UNVERIFIED}
+        for entry in entries
+        if _parse_time(entry.get("resetAt"), tz) is not None
     ]
     if manual_resets:
         manual_reset = max(
@@ -641,7 +672,7 @@ def _legacy_failure_entry(account, target_name, target_ref, tz=None):
         for alias in aliases
         if alias in failures
     ]
-    return _latest_entry(entries, "lastAttemptAt", tz=tz)
+    return _latest_entry(entries, "resetAt", "lastAttemptAt", tz=tz)
 
 
 def _legacy_aliases(account, target_name, target_ref):
@@ -703,7 +734,27 @@ def _state_event_time(state):
     return max(timestamps) if timestamps else None
 
 
+def _reset_time(entry, tz=None):
+    """Return the explicit reset event time, when ``resetAt`` is parseable."""
+    return _parse_time(dict(entry or {}).get("resetAt"), tz)
+
+
+_SCHEDULE_ZONE_OVERRIDE = ContextVar('streak_state_schedule_zone', default=None)
+
+
+@contextmanager
+def using_schedule_timezone(zone):
+    token = _SCHEDULE_ZONE_OVERRIDE.set(zone)
+    try:
+        yield
+    finally:
+        _SCHEDULE_ZONE_OVERRIDE.reset(token)
+
+
 def _state_schedule_timezone():
+    override = _SCHEDULE_ZONE_OVERRIDE.get()
+    if override is not None:
+        return override
     timezone_name = (
         str(os.getenv("SPARKFLOW_TIMEZONE") or "").strip()
         or str(os.getenv("TZ") or "").strip()
@@ -784,6 +835,7 @@ def _move_ref_record(account, bucket_name, old_ref, new_ref, time_key):
         else:
             latest = _latest_entry(
                 [old_record, new_record],
+                "resetAt",
                 time_key,
             )
         bucket[new_ref] = latest or dict(new_record)
@@ -808,14 +860,8 @@ def _prefer_state(left, right):
     right_time = _state_observation_time(right)
     left_confirmed = left_status in CONFIRMED_STATES
     right_confirmed = right_status in CONFIRMED_STATES
-    left_manual_reset = (
-        left_status == STATE_FAILED_RETRYABLE
-        and str(left.get("lastErrorCategory") or "") == "send_unconfirmed"
-    )
-    right_manual_reset = (
-        right_status == STATE_FAILED_RETRYABLE
-        and str(right.get("lastErrorCategory") or "") == "send_unconfirmed"
-    )
+    left_manual_reset = _reset_time(left) is not None
+    right_manual_reset = _reset_time(right) is not None
     same_day = _same_calendar_day(left_time, right_time)
 
     if left_manual_reset != right_manual_reset:
@@ -945,8 +991,29 @@ def _upgrade_state_key(account, old_ref, new_ref, target_name=""):
 def _state_from_legacy(account, target_name, target_ref, now):
     history = _legacy_history_entry(account, target_name, target_ref, now.tzinfo)
     failure = _legacy_failure_entry(account, target_name, target_ref, now.tzinfo)
-    history_time = _parse_time(history.get("sentAt"), now.tzinfo)
-    failure_time = _parse_time(failure.get("lastAttemptAt"), now.tzinfo)
+    history_reset_time = _reset_time(history, now.tzinfo)
+    failure_reset_time = _reset_time(failure, now.tzinfo)
+    history_time = history_reset_time or _parse_time(
+        history.get("sentAt"),
+        now.tzinfo,
+    )
+    failure_time = failure_reset_time or _parse_time(
+        failure.get("lastAttemptAt"),
+        now.tzinfo,
+    )
+    reset_candidates = [
+        (reset_time, entry)
+        for reset_time, entry in (
+            (history_reset_time, history),
+            (failure_reset_time, failure),
+        )
+        if reset_time is not None
+    ]
+    reset_time, reset_entry = max(
+        reset_candidates,
+        key=lambda item: item[0],
+        default=(None, {}),
+    )
     state = {
         "targetRef": target_ref,
         "displayName": target_name,
@@ -974,6 +1041,41 @@ def _state_from_legacy(account, target_name, target_ref, now):
             state["lastEvidenceDetail"] = str(
                 history.get("confirmationDetail") or ""
             )
+    if reset_time and _is_schedule_today(reset_time, now):
+        evidence_time = _state_observation_time(state)
+        if evidence_time is None or reset_time >= evidence_time:
+            state.update(
+                {
+                    "status": STATE_FAILED_RETRYABLE,
+                    "lastErrorCategory": "send_unconfirmed",
+                    "lastErrorReason": str(
+                        reset_entry.get("resetReason")
+                        or reset_entry.get("reason")
+                        or ""
+                    ),
+                    "lastAttemptAt": str(
+                        reset_entry.get("lastAttemptAt")
+                        or reset_entry.get("resetAt")
+                        or ""
+                    ),
+                    "resetAt": str(reset_entry.get("resetAt") or ""),
+                    "resetReason": str(
+                        reset_entry.get("resetReason")
+                        or reset_entry.get("reason")
+                        or ""
+                    ),
+                    "confirmationSource": "manual_reset",
+                    "lastEvidenceDetail": str(
+                        reset_entry.get("confirmationDetail")
+                        or reset_entry.get("reason")
+                        or reset_entry.get("resetReason")
+                        or ""
+                    ),
+                    "needsVerification": True,
+                }
+            )
+            if reset_entry.get("previousStatus"):
+                state["previousStatus"] = reset_entry["previousStatus"]
     failure_time_is_today = bool(
         failure and _is_schedule_today(failure_time, now)
     )
@@ -987,11 +1089,15 @@ def _state_from_legacy(account, target_name, target_ref, now):
             failure_time
             and (history_time is None or failure_time >= history_time)
         )
+        failure_is_manual_reset = failure_reset_time is not None
         if (
             failure_time
             and _is_schedule_today(failure_time, now)
             and failure_is_newer
-            and state.get("status") not in CONFIRMED_STATES
+            and (
+                failure_is_manual_reset
+                or state.get("status") not in CONFIRMED_STATES
+            )
         ):
             category = str(failure.get("category") or "")
             state["status"] = (
@@ -999,10 +1105,25 @@ def _state_from_legacy(account, target_name, target_ref, now):
                 if category in TERMINAL_FAILURE_CATEGORIES
                 else STATE_FAILED_RETRYABLE
             )
-            state["lastErrorCategory"] = category
+            state["lastErrorCategory"] = (
+                "send_unconfirmed" if failure_is_manual_reset else category
+            )
             state["lastErrorReason"] = str(failure.get("reason") or "")
-            state["lastAttemptAt"] = str(failure.get("lastAttemptAt") or "")
+            state["lastAttemptAt"] = str(
+                failure.get("lastAttemptAt")
+                or failure.get("resetAt")
+                or ""
+            )
             state["attemptCount"] = _attempt_count(failure)
+            if failure_is_manual_reset:
+                state["resetAt"] = str(failure.get("resetAt") or "")
+                state["resetReason"] = str(
+                    failure.get("resetReason")
+                    or failure.get("reason")
+                    or ""
+                )
+                state["confirmationSource"] = "manual_reset"
+                state["needsVerification"] = True
     state["_legacyEvidence"] = bool(
         state.get("status") != STATE_PENDING
         or state.get("lastErrorCategory")
@@ -1012,17 +1133,9 @@ def _state_from_legacy(account, target_name, target_ref, now):
 
 def _state_observation_time(state):
     state = dict(state or {})
-    if (
-        str(state.get("status") or "") == STATE_FAILED_RETRYABLE
-        and str(state.get("lastErrorCategory") or "") == "send_unconfirmed"
-    ):
-        reset_time = _parse_time(
-            state.get("resetAt")
-            or state.get("lastAttemptAt")
-            or state.get("updatedAt")
-        )
-        if reset_time is not None:
-            return reset_time
+    reset_time = _reset_time(state)
+    if reset_time is not None:
+        return reset_time
     timestamps = []
     for key in (
         "confirmedAt",
@@ -1052,22 +1165,16 @@ def _should_merge_legacy_state(existing, legacy):
     existing_time = _state_observation_time(existing)
     legacy_time = _state_observation_time(legacy)
     same_day = _same_calendar_day(existing_time, legacy_time)
-    existing_manual_reset = (
-        existing_status == STATE_FAILED_RETRYABLE
-        and str(existing.get("lastErrorCategory") or "") == "send_unconfirmed"
-    )
-    legacy_manual_reset = (
-        legacy_status == STATE_FAILED_RETRYABLE
-        and str(legacy.get("lastErrorCategory") or "") == "send_unconfirmed"
-    )
-    if existing_manual_reset:
-        if legacy_time and existing_time and legacy_time > existing_time:
-            return True
-        return False
-    if legacy_manual_reset:
-        if existing_time and legacy_time and existing_time > legacy_time:
-            return False
-        return True
+    existing_manual_reset = _reset_time(existing) is not None
+    legacy_manual_reset = _reset_time(legacy) is not None
+    if existing_manual_reset != legacy_manual_reset:
+        reset_time = existing_time if existing_manual_reset else legacy_time
+        other_time = legacy_time if existing_manual_reset else existing_time
+        reset_wins = bool(
+            reset_time
+            and (other_time is None or reset_time >= other_time)
+        )
+        return reset_wins if legacy_manual_reset else not reset_wins
     if (
         existing_status in CONFIRMED_STATES
         and legacy_status not in CONFIRMED_STATES
@@ -1145,6 +1252,9 @@ def _merge_legacy_state(existing, legacy, now):
         existing.pop("lastErrorCategory", None)
         existing.pop("lastErrorReason", None)
         existing.pop("lastAttemptAt", None)
+        existing.pop("resetAt", None)
+        existing.pop("resetReason", None)
+        existing.pop("previousStatus", None)
     existing["updatedAt"] = _iso(now)
     return True
 
@@ -1236,9 +1346,35 @@ def reconcile_account(account, now=None):
     return changed
 
 
+_READ_RECONCILIATIONS = ContextVar('streak_state_read_reconciliations', default=None)
+
+
+@contextmanager
+def read_snapshot(*, now=None):
+    """Reuse reconciliation only inside a read-only view of isolated account copies.
+
+    Do not use this context around dispatch, persistence or account mutation.
+    The object, clock and schedule timezone must all match before reusing it.
+    """
+    token = _READ_RECONCILIATIONS.set((_now(now), {}))
+    try:
+        yield
+    finally:
+        _READ_RECONCILIATIONS.reset(token)
+
+
 def target_state(account, target_name, now=None):
-    now = _now(now)
-    reconcile_account(account, now)
+    snapshot = _READ_RECONCILIATIONS.get()
+    if snapshot is None:
+        now = _now(now)
+        reconcile_account(account, now)
+    else:
+        clock, reconciliations = snapshot
+        now = _now(now) if now is not None else clock
+        key = (id(account), now.astimezone(timezone.utc), now.tzinfo, _state_schedule_timezone())
+        if reconciliations.get(key) is not account:
+            reconcile_account(account, now)
+            reconciliations[key] = account
     target_ref = resolve_target_ref(account, target_name)
     state = _state_bucket(account).get(target_ref) or {}
     return deepcopy(state)
@@ -1462,6 +1598,9 @@ def mark_failed(
 ):
     now = _now(now)
     state = _state_for_write(account, target_name, now)
+    reset_time = _reset_time(state, now.tzinfo)
+    if reset_time is not None and reset_time >= now:
+        return deepcopy(state)
     event_time = _state_event_time(state)
     if (
         state.get("status") in CONFIRMED_STATES
@@ -1660,8 +1799,108 @@ def failure_rejection_reason(state, now=None):
     return "existing_state_preferred"
 
 
+def platform_refusal(receipt):
+    if not isinstance(receipt, dict) or receipt.get("ok") is not False or receipt.get("call") != "message_send":
+        return False
+    rejection = receipt.get("rejection")
+    return (isinstance(rejection, dict) and rejection.get("key") == "status_code"
+            and str(rejection.get("value")) == "8610")
+
+
+MANUAL_RISK_RETRY = contextvars.ContextVar("manual_risk_retry", default=False)
+
+
+def manual_risk_retry_active():
+    return bool(MANUAL_RISK_RETRY.get())
+
+
+def platform_8101_refusal(receipt):
+    """Structured 8101 refusal evidence (outer fields may report OK)."""
+    if not isinstance(receipt, dict) or receipt.get("call") != "message_send":
+        return False
+    rejection = receipt.get("rejection")
+    return (isinstance(rejection, dict) and rejection.get("key") == "status_code"
+            and str(rejection.get("value")) == "8101")
+
+
+def platform_risk_active(account, now=None):
+    until = account.get("platform_risk_until")
+    if not until:
+        # Older stores only recorded the refusal on the affected target.
+        failures = account.get("failure_queue")
+        if not isinstance(failures, dict) or not failures:
+            return False
+        zone = _state_schedule_timezone()
+        today = _now(now).astimezone(zone).date()
+        for entry in failures.values():
+            if (isinstance(entry, dict) and entry.get("category") == "send_rejected"
+                    and platform_refusal(entry.get("serverReceipt"))):
+                at = _parse_time(entry.get("lastAttemptAt"), zone)
+                if at and at.date() == today:
+                    return True
+        return False
+    try:
+        expiry = datetime.fromisoformat(until)
+        return expiry.tzinfo is None or _now(now) < expiry
+    except (ValueError, TypeError):
+        return True
+
+
+def pause_for_platform_risk(account, source, now):
+    """Persist a fixed expiry so a later timezone edit cannot reopen the day."""
+    zone = _state_schedule_timezone()
+    name = (source.get("_personal_scope") or {}).get("schedule_timezone")
+    if name:
+        try:
+            zone = ZoneInfo(name)
+        except (ValueError, KeyError, TypeError):
+            pass
+    tomorrow = now.astimezone(zone).date() + timedelta(days=1)
+    expiry = datetime.combine(tomorrow, datetime.min.time(), zone)
+    account["platform_risk_until"] = expiry.astimezone(timezone.utc).isoformat()
+
+
+def refusal_8101_active(account, now=None):
+    until = account.get("refusal_8101_until")
+    if not until:
+        failures = account.get("failure_queue")
+        if not isinstance(failures, dict) or not failures:
+            return False
+        zone = _state_schedule_timezone()
+        today = _now(now).astimezone(zone).date()
+        for entry in failures.values():
+            if (isinstance(entry, dict) and entry.get("category") == "send_rejected"
+                    and platform_8101_refusal(entry.get("serverReceipt"))):
+                at = _parse_time(entry.get("lastAttemptAt"), zone)
+                if at and at.date() == today:
+                    return True
+        return False
+    try:
+        expiry = datetime.fromisoformat(until)
+        return expiry.tzinfo is None or _now(now) < expiry
+    except (ValueError, TypeError):
+        return True
+
+
+def pause_for_refusal_8101(account, source, now):
+    zone = _state_schedule_timezone()
+    name = (source.get("_personal_scope") or {}).get("schedule_timezone")
+    if name:
+        try:
+            zone = ZoneInfo(name)
+        except (ValueError, KeyError, TypeError):
+            pass
+    tomorrow = now.astimezone(zone).date() + timedelta(days=1)
+    expiry = datetime.combine(tomorrow, datetime.min.time(), zone)
+    account["refusal_8101_until"] = expiry.astimezone(timezone.utc).isoformat()
+
+
 def preflight_account(account, now=None):
     now = _now(now)
+    if platform_risk_active(account, now):
+        return {"healthy": False, "category": "platform_risk_8610", "reason": "平台风控（8610），今日暂停发送"}
+    if refusal_8101_active(account, now):
+        return {"healthy": False, "category": "platform_risk_8101", "reason": "平台拒收（8101），今日自动发送暂停"}
     failure = dict(account.get("account_failure") or {})
     last_attempt = _parse_time(failure.get("lastAttemptAt"), now.tzinfo)
     category = str(failure.get("category") or "").strip()

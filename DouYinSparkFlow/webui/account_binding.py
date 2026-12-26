@@ -8,7 +8,7 @@ from urllib.parse import quote
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from core import identity
+from core import identity, session_check
 from core.streak_state import LOGIN_FAILURE_CATEGORIES
 from webui import users
 
@@ -110,13 +110,15 @@ def binding_progress(account):
         "username": str(account.get("username") or ""),
         "login_generation": identity.account_login_generation(account),
         "identity_state": state,
+        "session": session_check.session_view(account),
+        "friend_count": len(account.get("friends_cache") or []),
         "verification": {field: str(check.get(field) or "")[:300] for field in ("state", "category", "reason")},
         "has_targets": bool(account.get("targets") or account.get("group_targets")),
         "next_url": "/accounts?_anchor=account-" + key,
     }
 
 
-def register_routes(app, *, principal, read_accounts):
+def register_routes(app, *, principal, read_accounts, refreshing=None):
     @app.get("/accounts/binding-status")
     async def status(request: Request):
         current = principal(request)
@@ -134,4 +136,9 @@ def register_routes(app, *, principal, read_accounts):
             accounts = [row for row in accounts if row.get("account_ref") == wanted]
             if not accounts:
                 return JSONResponse({"ok": False, "error": "找不到当前账号"}, status_code=404)
-        return JSONResponse({"ok": True, "accounts": [binding_progress(account) for account in accounts]}, headers={"Cache-Control": "no-store"})
+        results = []
+        for account in accounts:
+            progress = binding_progress(account)
+            progress["refreshing"] = bool(refreshing and refreshing(account))
+            results.append(progress)
+        return JSONResponse({"ok": True, "accounts": results}, headers={"Cache-Control": "no-store"})

@@ -126,6 +126,7 @@ class _PassiveDiagnostics:
         meta=self._request_meta(response.request)
         if meta is None:return
         if meta['call']=='send' and meta['method']=='POST':self._counts['context_send_responses']+=1
+        if meta['call']=='history':self._counts['context_history_responses']+=1
         if meta['call']=='consistency' and meta['method']=='POST':self._counts['context_consistency_responses']+=1
         self._record(dict(meta,kind='context_response',http_status=int(response.status)))
 
@@ -179,7 +180,7 @@ class _PassiveDiagnostics:
     def snapshot(self):
         # Independent lists/dicts: closing a page cannot mutate a returned record.
         return {'schema':1,'diagnostic_only':True,
-                **{k:self._counts[k] for k in ['context_send_requests','context_send_responses','context_send_failures','context_consistency_requests','context_consistency_responses','context_consistency_failures','page_errors','console_errors','sdk_warnings']},
+                **{k:self._counts[k] for k in ['context_send_requests','context_send_responses','context_send_failures','context_history_responses','context_consistency_requests','context_consistency_responses','context_consistency_failures','page_errors','console_errors','sdk_warnings']},
                 'events':[dict(x) for x in self._events],
                 **{k:list(v) for k,v in self._errors.items()}}
 

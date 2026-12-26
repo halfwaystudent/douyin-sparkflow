@@ -4,30 +4,29 @@
 {% block page_key %}settings{% endblock %}
 {% block title %}{% if is_admin %}设置{% else %}修改密码{% endif %}{% endblock %}
 
-{% block page_title %}{% if is_admin %}设置{% else %}修改密码{% endif %}{% endblock %}
-{% block page_sub %}{% if not is_admin %}<p class="page-sub">修改当前 Web 用户的登录密码。</p>{% endif %}{% endblock %}
-
+{% block page_title %}{{ '管理设置' if is_admin else '登录安全' }}{% endblock %}
+{% block topbar_actions %}{% endblock %}
 {% block content %}
 {% if is_admin %}
 {% set summary = ops.send_console.summary %}
-{% set total = summary.total_targets or 0 %}
 {% macro settings_link(id, icon, title, subtitle) %}
   <a href="#{{ id }}">
     <i data-lucide="{{ icon }}" aria-hidden="true"></i>
-    <span>{{ title }}</span>
+    <span class="settings-nav-copy"><span>{{ title }}</span><small>{{ subtitle }}</small></span>
+    <i class="settings-nav-chevron" data-lucide="chevron-right" aria-hidden="true"></i>
   </a>
 {% endmacro %}
 <div class="settings-layout" data-settings-tabs>
   <nav class="settings-nav" aria-label="设置分区">
     <section class="settings-nav-group" aria-labelledby="settings-nav-streak">
-      <h2 id="settings-nav-streak">续火花</h2>
+      <h2 id="settings-nav-streak">发送与播报</h2>
       {{ settings_link('messages', 'message-circle-heart', '消息与节奏', '默认模板、变体、发送间隔') }}
       {{ settings_link('schedule', 'calendar-clock', '发送时间', ops.daily_schedule or '尚未设置发送时间') }}
       {% if notify is defined %}{{ settings_link('notify', 'bell', '推送通知', '任务异常与每日汇总') }}{% endif %}
     </section>
     <section class="settings-nav-group" aria-labelledby="settings-nav-users">
       <h2 id="settings-nav-users">用户与登录</h2>
-      {{ settings_link('users', 'users-round', 'Web 用户', '管理用户与账号分配') }}
+      {{ settings_link('users', 'users-round', '成员管理', 'Web 用户、账号分配与会话') }}
       {% if registration is defined %}{{ settings_link('registration', 'user-plus', '注册与邀请', '注册方式与邀请管理') }}{% endif %}
       {{ settings_link('passkeys', 'fingerprint', '通行密钥', '使用指纹、面容或设备 PIN 登录') }}
     </section>
@@ -40,347 +39,27 @@
 
   <div class="settings-panels">
     <a class="settings-back" href="/settings" data-settings-back hidden><span aria-hidden="true">‹</span> 返回设置</a>
-    <section class="card settings-section" id="messages">
-      <div class="card-head">
-        <div>
-          <h2><i data-lucide="message-circle-heart"></i>消息与节奏</h2>
-          <p>个人发送内容留空时，使用这里的全局模板。</p>
-        </div>
-      </div>
-      <details class="settings-message-rules">
-        <summary>查看模板规则</summary>
-        <p>个人内容留空时，沿用全局固定模板、消息变体、节日模板及 <code>[API]</code> 等规则；修改全局内容会影响这些继承模板的个人计划。</p>
-        <p>已保存个人内容时，只使用个人内容，不与全局模板混用；个人内容里的 <code>[API]</code> 等标记按普通文字发送。</p>
-      </details>
-      <form method="post" action="/config" class="form-stack settings-message-form">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <div class="settings-message-group" role="group" aria-labelledby="settings-message-content">
-          <h3 id="settings-message-content">发送内容</h3>
-          <label class="field"><span>固定消息模板</span><input type="text" name="messageTemplate" value="{{ runtime_config.messageTemplate }}"></label>
-          <label class="field"><span>消息变体 <small>选填</small></span><textarea name="messageVariants" rows="3">{{ runtime_config.sendStrategy.messageVariants|join('\n') }}</textarea><small>每行一条；填写后优先从变体中随机选一条。</small></label>
-        </div>
-        <div class="settings-message-group" role="group" aria-labelledby="settings-message-pace">
-          <h3 id="settings-message-pace">发送节奏</h3>
-          <div class="settings-intervals">
-            <label class="field"><span>最短间隔（秒）</span><input type="number" name="messageIntervalSecondsMin" min="0" value="{{ runtime_config.sendStrategy.messageIntervalSecondsMin }}"></label>
-            <label class="field"><span>最长间隔（秒）</span><input type="number" name="messageIntervalSecondsMax" min="0" value="{{ runtime_config.sendStrategy.messageIntervalSecondsMax }}"></label>
-          </div>
-          <label class="field">
-            <span>发送顺序</span>
-            <select name="shuffleTargets">
-              <option value="on" {% if runtime_config.sendStrategy.shuffleTargets %}selected{% endif %}>随机打乱</option>
-              <option value="" {% if not runtime_config.sendStrategy.shuffleTargets %}selected{% endif %}>按配置顺序</option>
-            </select>
-          </label>
-        </div>
-        <div class="form-actions"><button class="button button-primary" type="submit"><i data-lucide="check"></i><span>保存消息设置</span></button></div>
-      </form>
-    </section>
+    {% include '_panel_messages.html' %}
 
-    <section class="card settings-section" id="schedule">
-      <div class="card-head">
-        <div>
-          <h2><i data-lucide="calendar-clock"></i>发送窗口</h2>
-          <p>当前：{{ ops.daily_schedule or "未配置" }} · 下一轮 {{ ops.schedule.nextTriggerDisplay or "-" }}</p>
-        </div>
-      </div>
-      {% set window_state = schedule_window_state() %}
-      {% if window_state.inside %}
-      <p class="notice-inline warning" style="margin-bottom: 16px">
-        <i data-lucide="triangle-alert"></i>
-        <span>现在是发送窗口 {{ window_state.label }} 内（到 {{ "%02d"|format(window_state.endHour) }}:00 结束），窗口配置在此期间不可修改；窗口结束后再改即可。</span>
-      </p>
-      {% endif %}
-      <form method="post" action="/ops/schedule" class="form-stack" data-schedule-preview-url="/ops/schedule/preview">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <label class="field">
-          <span>自动发送窗口（触发间隔固定 20 分钟），例如 10:00-18:00</span>
-          <input type="text" name="daily_schedule" value="{{ ops.daily_schedule }}" placeholder="10:00-18:00/20m 或单个 10:00">
-          <small>只填 <code>HH:MM</code> 表示每天一次的固定时间；窗口模式的起止必须是整点。</small>
-        </label>
-        <div class="form-actions">
-          <button class="button button-quiet" type="button" data-schedule-preview>
-            <i data-lucide="eye"></i><span>预览效果</span>
-          </button>
-          <button class="button button-primary" type="submit">
-            <i data-lucide="check"></i><span>更新发送窗口</span>
-          </button>
-        </div>
-        <div class="schedule-preview" data-schedule-preview-result hidden></div>
-      </form>
-    </section>
+    {% include '_panel_schedule.html' %}
 
-    <section class="card settings-section" id="ops">
-      <div class="card-head">
-        <div>
-          <h2><i data-lucide="wrench"></i>运维操作</h2>
-          <p>手动触发发送、维护备用代理。任务运行中时发送类按钮会自动禁用。</p>
-        </div>
-        <a class="section-link" href="/ops/logs">运行日志<i data-lucide="arrow-right"></i></a>
-      </div>
-      <div class="ops-grid">
-        <form
-          method="post"
-          action="/ops/run-failed"
-          data-confirm-title="补发异常目标"
-          data-confirm="将检查可重试的异常目标；显示数量不等于实际发送数。结果不明的目标不会自动重发。确认继续吗？"
-          data-confirm-accept="开始补发"
-          data-confirm-tone="primary"
-        >
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <button class="button button-quiet" type="submit" data-action-count-source="attention" {% if ops.task_lock.running or summary.today_attention_targets == 0 %}disabled{% endif %}>
-            <i data-lucide="rotate-ccw"></i><span>补发异常</span>
-          </button>
-        </form>
-        <form
-          method="post"
-          action="/ops/run-now"
-          data-confirm-title="全部重发"
-          data-confirm="将向全部 {{ total }} 个目标再次发送消息。确认继续吗？"
-          data-confirm-accept="确认全部重发"
-        >
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <button class="button button-quiet" type="submit" data-disable-while-running data-action-count-source="total" {% if ops.task_lock.running or total == 0 %}disabled{% endif %}>
-            <i data-lucide="send"></i><span>全部重发</span>
-          </button>
-        </form>
-        {% if host_operations_enabled %}
-        <form method="post" action="/ops/proxy/refresh">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <button class="button button-quiet" type="submit"><i data-lucide="cloud-download"></i><span>刷新代理订阅</span></button>
-        </form>
-        <form
-          method="post"
-          action="/ops/proxy/restart"
-          data-confirm-title="重启代理容器"
-          data-confirm="重启期间登录浏览器和备用网络可能短暂断网。确认继续吗？"
-          data-confirm-accept="确认重启"
-        >
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <button class="button button-danger" type="submit"><i data-lucide="power"></i><span>重启代理</span></button>
-        </form>
-        {% endif %}
-      </div>
-    </section>
+    {% include '_panel_ops.html' %}
 
-    <section class="card settings-section" id="system">
-      <div class="card-head">
-        <div>
-          <h2><i data-lucide="server-cog"></i>系统</h2>
-          <p>路径、登录工作区接口、网络出口和管理员密码。</p>
-        </div>
-      </div>
-      <form method="post" action="/settings" class="form-stack">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <div class="form-grid">
-          <label class="field"><span>Compose 根目录</span><input type="text" name="compose_root" value="{{ app_settings.compose_root }}"></label>
-          <label class="field"><span>任务日志文件</span><input type="text" name="ops_log_file" value="{{ app_settings.ops_log_file }}"><small>仅允许应用 logs 目录内的 .log 文件。</small></label>
-          <label class="field"><span>代理刷新脚本</span><input type="text" name="proxy_refresh_script" value="{{ app_settings.proxy_refresh_script }}"></label>
-          <label class="field"><span>登录桌面 API</span><input type="text" name="login_desktop_api_url" value="{{ app_settings.login_desktop_api_url }}"></label>
-          <label class="field">
-            <span>抖音网络出口</span>
-            <select name="douyin_network_mode">
-              <option value="direct" {% if app_settings.douyin_network_mode|default("direct") == "direct" %}selected{% endif %}>直连（默认）</option>
-              <option value="mihomo" {% if app_settings.douyin_network_mode == "mihomo" %}selected{% endif %}>Mihomo（高级）</option>
-            </select>
-          </label>
-          <label class="field"><span>Mihomo 代理地址</span><input type="text" name="douyin_proxy_url" value="{{ app_settings.douyin_proxy_url|default("http://proxy:7890") }}" placeholder="http://proxy:7890"><small>仅在选择 Mihomo 时使用。</small></label>
-          <label class="field"><span>Web 控制台端口</span><input type="number" min="1" max="65535" name="ui_port" value="{{ app_settings.ui_port }}"></label>
-        </div>
-        <fieldset>
-          <legend>修改管理员密码（留空表示不修改）</legend>
-          <label class="field"><span>当前密码</span><input type="password" name="current_password" autocomplete="current-password"></label>
-          <div class="form-grid">
-            <label class="field"><span>新密码</span><input type="password" name="new_password" autocomplete="new-password" minlength="10" title="至少 10 位，包含字母、数字、符号中的至少两种"></label>
-            <label class="field"><span>确认新密码</span><input type="password" name="confirm_password" autocomplete="new-password"></label>
-          </div>
-        </fieldset>
-        <div class="form-actions"><button class="button button-primary" type="submit"><i data-lucide="check"></i><span>保存系统设置</span></button></div>
-      </form>
-    </section>
+    {% include '_panel_system.html' %}
 
     {% if notify is defined %}
-    <section class="card settings-section" id="notify">
-      <div class="card-head">
-        <div>
-          <h2><i data-lucide="bell"></i>推送通知</h2>
-          <p>任务失败和每日汇总推送到下列机器人。全局一套配置，接收所有账号的消息；仅管理员可见。</p>
-        </div>
-      </div>
-      <form method="post" action="/settings/notifications" class="form-stack" data-ajax-submit>
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <label class="check"><input type="checkbox" name="notify_enabled" {% if notify.enabled %}checked{% endif %}><span>启用推送通知（关闭时所有渠道都不发送）</span></label>
-
-        {% set tg = notify.channels.telegram %}
-        <fieldset>
-          <legend>Telegram Bot</legend>
-          <label class="check"><input type="checkbox" name="notify_telegram_enabled" {% if tg.enabled %}checked{% endif %}><span>启用</span></label>
-          <label class="check"><input type="checkbox" name="notify_telegram_use_proxy" {% if tg.useProxy %}checked{% endif %}><span>通过 Mihomo 代理发送（服务器直连 api.telegram.org 不可用时开启）</span></label>
-          <div class="form-grid">
-            <label class="field"><span>Bot Token</span><input type="password" name="notify_telegram_botToken" value="" placeholder="{{ tg.masked.botToken or '未设置' }}" autocomplete="off"><small>已保存：{{ tg.masked.botToken or "未设置" }}。留空保持原值。</small></label>
-            <label class="field"><span>Chat ID</span><input type="text" name="notify_telegram_chatId" value="{{ tg.chatId }}"></label>
-          </div>
-          <label class="check"><input type="checkbox" name="notify_telegram_botToken_clear"><span>清除已保存的 Token</span></label>
-        </fieldset>
-
-        {% set dt = notify.channels.dingtalk %}
-        <fieldset>
-          <legend>钉钉自定义机器人</legend>
-          <label class="check"><input type="checkbox" name="notify_dingtalk_enabled" {% if dt.enabled %}checked{% endif %}><span>启用</span></label>
-          <label class="check"><input type="checkbox" name="notify_dingtalk_use_proxy" {% if dt.useProxy %}checked{% endif %}><span>通过 Mihomo 代理发送</span></label>
-          <div class="form-grid">
-            <label class="field"><span>Webhook 地址</span><input type="password" name="notify_dingtalk_webhookUrl" value="" placeholder="{{ dt.masked.webhookUrl or '未设置' }}" autocomplete="off"><small>已保存：{{ dt.masked.webhookUrl or "未设置" }}。留空保持原值。</small></label>
-            <label class="field"><span>加签密钥（可选）</span><input type="password" name="notify_dingtalk_secret" value="" placeholder="{{ dt.masked.secret or '未设置' }}" autocomplete="off"><small>已保存：{{ dt.masked.secret or "未设置" }}。留空保持原值。</small></label>
-          </div>
-          <label class="check"><input type="checkbox" name="notify_dingtalk_webhookUrl_clear"><span>清除已保存的 Webhook 地址</span></label>
-          <label class="check"><input type="checkbox" name="notify_dingtalk_secret_clear"><span>清除已保存的加签密钥</span></label>
-        </fieldset>
-
-        {% set wc = notify.channels.wecom %}
-        <fieldset>
-          <legend>企业微信群机器人</legend>
-          <label class="check"><input type="checkbox" name="notify_wecom_enabled" {% if wc.enabled %}checked{% endif %}><span>启用</span></label>
-          <label class="check"><input type="checkbox" name="notify_wecom_use_proxy" {% if wc.useProxy %}checked{% endif %}><span>通过 Mihomo 代理发送</span></label>
-          <label class="field"><span>Webhook 地址</span><input type="password" name="notify_wecom_webhookUrl" value="" placeholder="{{ wc.masked.webhookUrl or '未设置' }}" autocomplete="off"><small>已保存：{{ wc.masked.webhookUrl or "未设置" }}。留空保持原值。</small></label>
-          <label class="check"><input type="checkbox" name="notify_wecom_webhookUrl_clear"><span>清除已保存的 Webhook 地址</span></label>
-        </fieldset>
-
-        {% set wh = notify.channels.webhook %}
-        <fieldset>
-          <legend>通用 Webhook（JSON POST，可接入 Bark、Server酱等）</legend>
-          <label class="check"><input type="checkbox" name="notify_webhook_enabled" {% if wh.enabled %}checked{% endif %}><span>启用</span></label>
-          <label class="check"><input type="checkbox" name="notify_webhook_use_proxy" {% if wh.useProxy %}checked{% endif %}><span>通过 Mihomo 代理发送</span></label>
-          <label class="field"><span>接收地址</span><input type="password" name="notify_webhook_url" value="" placeholder="{{ wh.masked.url or '未设置' }}" autocomplete="off"><small>已保存：{{ wh.masked.url or "未设置" }}。留空保持原值。请求体包含 title、text、event、date。</small></label>
-          <label class="check"><input type="checkbox" name="notify_webhook_url_clear"><span>清除已保存的接收地址</span></label>
-        </fieldset>
-
-        <div class="form-actions"><button class="button button-primary" type="submit"><i data-lucide="check"></i><span>保存推送设置</span></button></div>
-        <div id="notify-feedback" class="flash" role="status" aria-live="polite" tabindex="-1" hidden></div>
-      </form>
-      <div class="notify-tests">
-        <p class="page-sub"><small>测试消息使用已保存的配置，修改后请先保存再测试。</small></p>
-        {% for key, channel in notify.channels.items() %}
-        <form method="post" action="/settings/notifications/test" class="form-actions" data-ajax-submit>
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <input type="hidden" name="channel" value="{{ key }}">
-          <button class="button button-quiet" type="submit"><i data-lucide="send"></i><span>发送测试消息（{{ channel.label }}）</span></button>
-          <div id="notify-test-feedback-{{ key }}" class="flash" data-form-feedback role="status" aria-live="polite" tabindex="-1" hidden></div>
-        </form>
-        {% endfor %}
-      </div>
-    </section>
+    {% include '_panel_notify.html' %}
     {% endif %}
 
     {% include 'passkeys.html' %}
     {% if registration is defined %}{% include 'registration_settings.html' %}{% endif %}
-    <section class="card settings-section" id="users">
-      <div class="card-head">
-        <div>
-          <h2><i data-lucide="users-round"></i>Web 用户</h2>
-          <p>给朋友开一个普通用户，只能看到分配给他的抖音账号。管理员始终能看到全部账号。</p>
-        </div>
-        <span class="pill">{{ web_users|length }} 个普通用户</span>
-      </div>
-
-      <details class="fold" {% if not web_users %}open{% endif %}>
-        <summary>
-          <span class="account-ident">
-            <span class="account-avatar"><i data-lucide="user-plus"></i></span>
-            <span class="account-name"><strong>新建用户</strong><small>账号绑定以后也可以调整</small></span>
-          </span>
-          <i class="fold-chevron" data-lucide="chevron-down"></i>
-        </summary>
-        <div class="fold-body">
-          <form method="post" action="/admin/users/create" class="form-stack">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <div class="form-grid">
-              <label class="field"><span>用户名</span><input type="text" name="username" pattern="[A-Za-z0-9_.-]+" required><small>字母、数字、下划线、点或短横线</small></label>
-              <label class="field"><span>初始密码</span><input type="password" name="password" autocomplete="new-password" minlength="10" title="至少 10 位，包含字母、数字、符号中的至少两种" required></label>
-            </div>
-            <label class="check"><input type="checkbox" name="enabled" checked><span>允许登录</span></label>
-            <fieldset>
-              <legend>分配账号（可多选，也可以先不选）</legend>
-              <div class="check-grid">
-                {% for account in all_accounts %}
-                <label class="check"><input type="checkbox" name="account_refs" value="{{ account.account_ref }}"><span>{{ account.username }}（{{ account.unique_id }}）</span></label>
-                {% else %}
-                <p class="muted compact">当前没有可分配的抖音账号。</p>
-                {% endfor %}
-              </div>
-            </fieldset>
-            <div class="form-actions"><button class="button button-primary" type="submit"><i data-lucide="user-plus"></i><span>创建用户</span></button></div>
-          </form>
-        </div>
-      </details>
-
-      <div class="user-list">
-        {% for web_user in web_users %}
-        <details class="fold">
-          <summary>
-            <span class="account-ident">
-              <span class="account-avatar">{{ (web_user.username or "U")[:1] }}</span>
-              <span class="account-name"><strong>{{ web_user.username }}</strong><small>{{ web_user.account_refs|length }} 个绑定账号</small></span>
-            </span>
-            <span class="summary-metrics"><span class="pill {% if web_user.enabled %}success{% else %}warning{% endif %}">{% if web_user.registration_pending %}待审核{% elif web_user.enabled %}可登录{% else %}已停用{% endif %}</span></span>
-            <i class="fold-chevron" data-lucide="chevron-down"></i>
-          </summary>
-          <div class="fold-body">
-            <form method="post" action="/admin/users/{{ web_user.username }}/update" class="form-stack">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <div class="form-grid">
-                <label class="field"><span>用户名</span><input type="text" name="new_username" value="{{ web_user.username }}" pattern="[A-Za-z0-9_.-]+" required></label>
-                <label class="field"><span>重置密码（留空不修改）</span><input type="password" name="password" autocomplete="new-password" minlength="10" title="至少 10 位，包含字母、数字、符号中的至少两种"></label>
-              </div>
-              <label class="check"><input type="checkbox" name="enabled" {% if web_user.enabled %}checked{% endif %}><span>允许登录</span></label>
-              <fieldset>
-                <legend>绑定账号（全部不选表示解除所有绑定）</legend>
-                <div class="check-grid">
-                  {% for account in all_accounts %}
-                  <label class="check"><input type="checkbox" name="account_refs" value="{{ account.account_ref }}" {% if account.account_ref in web_user.account_refs %}checked{% endif %}><span>{{ account.username }}（{{ account.unique_id }}）</span></label>
-                  {% else %}
-                  <p class="muted compact">当前没有可分配的抖音账号。</p>
-                  {% endfor %}
-                </div>
-              </fieldset>
-              <div class="form-actions"><button class="button button-primary" type="submit"><i data-lucide="check"></i><span>保存用户</span></button></div>
-            </form>
-            <form method="post" action="/admin/users/{{ web_user.username }}/revoke-sessions" data-confirm="撤销该用户的所有登录会话？用户可以用原密码重新登录。">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button class="button button-secondary button-sm" type="submit"><i data-lucide="log-out"></i><span>退出所有会话</span></button>
-            </form>
-            {% if passkeys_enabled %}
-            <form method="post" action="/admin/users/{{ web_user.username }}/revoke-passkeys" data-confirm="移除该用户的全部通行密钥并撤销会话？用户仍可用密码登录。">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button class="button button-danger button-sm" type="submit">移除全部通行密钥</button>
-            </form>
-            {% endif %}
-            <form method="post" action="/admin/users/{{ web_user.username }}/delete" data-confirm-title="删除 Web 用户" data-confirm="只删除 Web 用户并解除账号绑定，不删除抖音账号数据。确认继续吗？" data-confirm-accept="确认删除">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button class="button button-danger button-sm" type="submit"><i data-lucide="trash-2"></i><span>删除用户</span></button>
-            </form>
-          </div>
-        </details>
-        {% endfor %}
-      </div>
-    </section>
+    {% include '_panel_users.html' %}
   </div>
 </div>
 {% else %}
+<div class="settings-section v4-stack" id="passkeys">
 {% include 'passkeys.html' %}
-<section class="card settings-section" id="password" style="max-width: 560px">
-  <div class="card-head">
-    <div>
-      <h2><i data-lucide="key-round"></i>修改登录密码</h2>
-      <p>修改后需要用新密码重新登录。</p>
-    </div>
-  </div>
-  <form method="post" action="/account/password" class="form-stack">
-    <label class="field"><span>当前密码</span><input type="password" name="current_password" autocomplete="current-password" required></label>
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <label class="field"><span>新密码</span><input type="password" name="new_password" autocomplete="new-password" minlength="10" title="至少 10 位，包含字母、数字、符号中的至少两种" required></label>
-    <label class="field"><span>确认新密码</span><input type="password" name="confirm_password" autocomplete="new-password" required></label>
-    <div class="form-actions"><button class="button button-primary" type="submit"><i data-lucide="check"></i><span>保存密码</span></button></div>
-  </form>
-</section>
+{% include '_panel_password.html' %}
+</div>
 {% endif %}
 {% endblock %}

@@ -3,257 +3,388 @@
 {% block nav_key %}accounts{% endblock %}
 {% block page_key %}accounts{% endblock %}
 {% block title %}账号{% endblock %}
-
-{% block eyebrow %}<span>{{ accounts|length }} 个抖音账号</span>{% endblock %}
-{% block page_title %}账号与好友{% endblock %}
-{% block page_sub %}<p class="page-sub">管理每个账号要续火花的好友，以及登录态和启用状态。</p>{% endblock %}
-
+{% block page_title %}{{ '账号' if is_admin else '我的账号' }}{% endblock %}
+{% block page_sub %}<p class="page-sub">管理抖音号登录状态、发送目标与自动续火花设置。</p>{% endblock %}
 {% block topbar_actions %}
-<button class="button button-quiet" type="button" data-refresh-all-friends {% if not accounts %}hidden disabled{% endif %}>
-  <i data-lucide="refresh-cw"></i><span>刷新全部好友</span>
-</button>
-<a class="button button-primary" href="/login-workspace">
-  <i data-lucide="user-plus"></i><span>添加账号</span>
-</a>
+<a class="button button-primary" href="/login-workspace#start"><i data-lucide="user-plus"></i><span>添加账号</span></a>
 {% endblock %}
 
 {% block content %}
-<p class="notice-inline" data-refresh-all-friends-summary style="margin-bottom: 16px" hidden></p>
+<p class="notice-inline" data-refresh-all-friends-summary style="margin-bottom: 12px" hidden></p>
 
-<div>
-  {% set duplicates = duplicate_display_names(accounts) %}
-  {% set enabled_accounts = accounts|rejectattr('enabled', 'equalto', false)|list %}
-  {% set disabled_accounts = accounts|selectattr('enabled', 'equalto', false)|list %}
-  {% if accounts %}
-  {% set legacy_anchors = namespace(ids=[]) %}
-  {% set visible_record_refs = accounts|map(attribute='account_ref')|list %}
-  {% for account in enabled_accounts + disabled_accounts %}
-  {% if loop.index0 == enabled_accounts|length and disabled_accounts %}
-  <details class="disabled-accounts fold">
-    <summary>已停用账号（{{ disabled_accounts|length }}）<i class="fold-chevron" data-lucide="chevron-down"></i></summary>
-    <div class="disabled-accounts-list">
-  {% endif %}
-  {% set duplicate_count = duplicates.get(account.username, 0) %}
-  {% set enabled = account.enabled|default(true) %}
-  <details class="fold" id="account-{{ account.account_ref|urlencode }}">
-    <summary>
-      <span class="account-ident">
-        <span class="account-avatar">{{ (account.username or "A")[:1] }}</span>
-        <span class="account-name">
-          <strong data-account-saved-name>{{ account.username }}</strong>
-          <small><span data-account-target-count>{{ account.targets|length }}</span> 个发送目标 · {{ account.friends_cache|default([], true)|length }} 个缓存好友</small>
+{% set duplicates = duplicate_display_names(accounts) %}
+{% set enabled_accounts = accounts|rejectattr('enabled', 'equalto', false)|list %}
+{% set disabled_accounts = accounts|selectattr('enabled', 'equalto', false)|list %}
+{% set ordered_accounts = enabled_accounts + disabled_accounts %}
+
+{% if ordered_accounts %}
+<div class="v4-acct-split" data-acct-split>
+  <div class="v4-acct-left">
+    <div class="v4-list" role="list" aria-label="账号列表">
+      {% for account in ordered_accounts %}
+      {% set enabled = account.enabled|default(true) %}
+      {% set session = session_view(account) if session_view is defined else {} %}
+      <button type="button" class="v4-row v4-acct-pick" data-acct-select="{{ account.account_ref }}">
+        <span class="v4-avatar {{ 'blue' if loop.index0 % 2 == 1 else '' }}">{{ (account.username or "A")[:1] }}</span>
+        <span class="v4-row-copy">
+          <b data-acct-list-name>{{ account.username }}</b>
+          <small><span data-acct-list-count>{{ account.targets|length }}</span> 个目标 · 缓存 {{ account.friends_cache|default([], true)|length }} 人</small>
         </span>
-      </span>
-      <span class="summary-metrics">
-        <span class="pill warning" data-account-draft hidden>未保存</span>
-        {% set check = (account.login_verification or {}).get("state", "") %}
-        {% set ident = identity_view(account) %}
-        {% set patrol = patrol_view(account) %}
-        {# Actionable findings roll into one aggregate pill: duplicates, failed
-           login verification, unverified identity and patrol issues all count,
-           keeping the summary row to at most two badges plus the draft marker. #}
-        {% set issue_bits = [] %}
-        {% if duplicate_count > 1 %}{% set issue_bits = issue_bits + ['同名账号 ' ~ duplicate_count ~ ' 个'] %}{% endif %}
-        {% if check == "unverified" %}{% set issue_bits = issue_bits + ['登录态未能验证'] %}
-        {% elif check == "login_required" %}{% set issue_bits = issue_bits + ['需重新登录'] %}{% endif %}
-        {% if ident.identity_state in ['unverified', 'conflict'] %}{% set issue_bits = issue_bits + [ident.identity_label] %}{% endif %}
-        {% if patrol.has and patrol.conclusion != 'ok' %}{% set issue_bits = issue_bits + ['巡查' ~ patrol.conclusionLabel] %}{% endif %}
-        {% if check == "verifying" %}<span class="pill" title="保存后正在后台验证登录态并刷新好友列表">登录态验证中</span>{% endif %}
-        {% if issue_bits %}
-        <span class="pill {% if ident.identity_state == 'conflict' or check == 'login_required' %}danger{% else %}warning{% endif %}" title="需要处理：{{ issue_bits|join(' · ') }}">需处理 {{ issue_bits|length }} 项</span>
-        {% endif %}
-        <span class="pill {% if ident.identity_state == 'conflict' %}danger{% elif ident.identity_state == 'verified' %}success{% elif ident.identity_state == 'unverified' %}warning{% endif %}" title="{{ ident.identity_hint }}" data-identity-state="{{ ident.identity_state }}">{{ ident.identity_label }}</span>
-        <span class="pill {% if enabled %}success{% else %}warning{% endif %}" data-account-enabled {% if enabled %}hidden{% endif %}>{% if enabled %}已启用{% else %}已停用{% endif %}</span>
-      </span>
-      <i class="fold-chevron" data-lucide="chevron-down"></i>
-    </summary>
-    <div class="fold-body">
-      {% set ident_ids = identity_view(account) %}
-      <p class="fold-meta">{% if ident_ids.platform_uid %}平台 UID {{ ident_ids.platform_uid }}{% else %}历史 ID {{ account.unique_id }}（类型未知）{% endif %}{% if ident_ids.display_id %} · 页面显示 ID {{ ident_ids.display_id }}{% endif %}{% if patrol.has %} · 上次巡查 {{ patrol.checkedDisplay or patrol.checkedAt }}（{{ patrol.conclusionLabel }}，{{ patrol.trigger }}）{% endif %}</p>
-      {% if account.unique_id not in legacy_anchors.ids and account.unique_id not in visible_record_refs %}
-      <span id="account-{{ account.unique_id|urlencode }}" aria-hidden="true"></span>
-      {% set legacy_anchors.ids = legacy_anchors.ids + [account.unique_id] %}
-      {% endif %}
-      <form method="post" action="/accounts/{{ account.unique_id }}/update" class="form-stack account-editor" data-editor-form data-editor-kind="account" data-review-url="/accounts?_anchor=account-{{ account.account_ref|urlencode }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="account_ref" value="{{ account.account_ref }}">
-        <input type="hidden" name="login_generation" value="{{ account.login_generation|default('') }}">
-        <input type="hidden" name="edit_revision" value="{{ account_edit_revision(account) }}">
-        <div class="account-section-heading"><strong>账号设置</strong><span>显示名称与自动发送</span></div>
-        <div class="form-grid">
-          <label class="field">
-            <span>显示名</span>
-            <input type="text" name="username" value="{{ account.username }}">
-          </label>
-          <div class="field">
-            <span>自动续火花</span>
-            <label class="check"><input type="checkbox" name="enabled" {% if enabled %}checked{% endif %}><span>启用这个账号的自动发送</span></label>
-          </div>
-        </div>
-        <div
-          class="friend-picker"
-          data-account-id="{{ account.unique_id }}"
-          data-record-key="{{ account.account_ref }}"
-          data-cache-url="/accounts/{{ account.unique_id }}/picker-cache?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}"
-          data-refresh-url="/accounts/{{ account.unique_id }}/friends/refresh?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}"
-          data-csrf-token="{{ csrf_token }}"
-        >
-          <div class="friend-picker-toolbar">
-            <div>
-              <strong>选择目标好友</strong>
-              <p class="friend-picker-status">
-                {% if account.friends_cache_updated_at %}上次刷新：{{ account.friends_cache_updated_at }}{% if cache_age_label(account.friends_cache_updated_at) %}（{{ cache_age_label(account.friends_cache_updated_at) }}）{% endif %}{% else %}尚未读取好友列表{% endif %}
-              </p>
-            </div>
-            <button class="button button-quiet button-sm friend-refresh-button" type="button">
-              <i data-lucide="refresh-cw"></i><span>刷新好友列表</span>
-            </button>
-          </div>
-          <input class="friend-search-input" type="search" placeholder="搜索好友昵称" aria-label="搜索好友">
-          <p class="friend-picker-summary">已选 0 人</p>
-          <div class="friend-picker-list"></div>
-          <script type="application/json" id="friends-cache-{{ account.account_ref }}">[]</script>
-          <script type="application/json" id="selected-targets-{{ account.account_ref }}">{{ account.targets|default([], true)|tojson }}</script>
-        </div>
-        <label class="field account-manual-targets">
-          <span>手动补充好友</span>
-          <textarea class="targets-textarea" name="targets" rows="3" placeholder="每行一个好友昵称；也可在上面的列表中勾选">{% for target in account.targets|default([], true) %}{% if not target.startswith(('群聊：', '群聊:')) %}{{ target }}
-{% endif %}{% endfor %}</textarea>
-        </label>
-        <section class="group-target-editor" data-group-targets="true" aria-labelledby="group-targets-{{ account.account_ref }}">
-          <div class="group-target-editor-heading">
-            <div>
-              <strong id="group-targets-{{ account.account_ref }}">群聊目标</strong>
-              <p class="friend-picker-status" data-group-status>{% if account.group_cache_updated_at %}上次刷新：{{ account.group_cache_updated_at }}{% else %}尚未读取群列表{% endif %}</p>
-            </div>
-            <button class="button button-quiet button-sm group-refresh-button" type="button">刷新群列表</button>
-          </div>
-          <div class="group-picker" data-account-id="{{ account.unique_id }}" data-record-key="{{ account.account_ref }}" data-cache-url="/accounts/{{ account.unique_id }}/picker-cache?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}" data-refresh-url="/accounts/{{ account.unique_id }}/groups/refresh?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}" data-csrf-token="{{ csrf_token }}">
-            <div class="group-picker-notices">{% for target, notice in (account.group_target_notices|default({}, true)).items() %}<span class="pill {% if notice.kind == 'missing' %}danger{% else %}warning{% endif %}">{{ '未找到此群' if notice.kind == 'missing' else '已改名为 ' ~ notice.currentName }}</span>{% endfor %}</div>
-            <div class="group-picker-list">{% for target, conversation_id in (account.group_target_bindings|default({}, true)).items() %}<label><input type="checkbox" name="group_bind" value="{{ conversation_id }}" checked><span>{{ target }}（{{ conversation_id }}）</span></label>{% endfor %}</div>
-            <script type="application/json" id="groups-cache-{{ account.account_ref }}">[]</script>
-            <script type="application/json" id="group-bindings-{{ account.account_ref }}">{{ account.group_target_bindings|default({}, true)|tojson }}</script>
-          </div>
-          <div class="group-target-editor-heading">
-            <div>
-              <strong>手动填写群名（未绑定编号，仅支持一屏内的群）</strong>
-              <p>群名重复时会拒绝发送，不会猜测选择。</p>
-            </div>
-          </div>
-          <label class="field">
-            <span class="sr-only">群聊名称</span>
-            <textarea class="group-targets-textarea" name="group_targets" rows="3" placeholder="每行一个群名称，例如：同名会话">{% for target in account.targets|default([], true) %}{% if target.startswith(('群聊：', '群聊:')) and target not in (account.group_target_bindings|default({}, true)) %}{{ target.removeprefix('群聊：').removeprefix('群聊:') }}
-{% endif %}{% endfor %}</textarea>
-          </label>
-          <p class="group-target-editor-note">好友与群聊分别保存；群火花状态请以发送明细为准。</p>
-        </section>
-        <div class="form-actions editor-actions" data-editor-actions>
-          <button class="button button-primary" type="submit" data-editor-save><i data-lucide="check"></i><span data-editor-save-label>保存这个账号</span></button>
-          <span class="muted compact" data-editor-state aria-live="polite"></span>
-          {% if request.session.get('setup_in_progress') %}<a class="button button-quiet" href="/setup?account={{ account.account_ref|urlencode }}" data-editor-next {% if not account.targets %}hidden{% endif %}>继续设置</a>{% endif %}
-          <a class="button button-quiet" href="/login-workspace?relogin_ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}">
-            <i data-lucide="scan-qr-code"></i><span>重新登录</span>
-          </a>
-        </div>
-        <p class="notice-inline" data-editor-feedback role="status" aria-live="polite" hidden></p>
-        <a class="section-link" href="/accounts?_anchor=account-{{ account.unique_id|urlencode }}" data-editor-review target="_blank" rel="noopener" hidden>在新页核对已保存内容</a>
-      </form>
-      {% set patrol = patrol_view(account) %}
-      <section class="patrol-panel" data-patrol-panel style="padding-top: 14px; border-top: 1px solid var(--line)">
-        <div class="friend-picker-toolbar">
-          <div>
-            <strong>账号巡查</strong>
-            <p class="friend-picker-status" data-patrol-status>
-              {% if patrol.has %}最近一次：{{ patrol.checkedDisplay or patrol.checkedAt }}（{{ patrol.trigger }}） · <span class="pill {{ patrol.pill }}" data-patrol-conclusion="{{ patrol.conclusion }}">{{ patrol.conclusionLabel }}</span>{% if patrol.friendCount %} · 读到 {{ patrol.friendCount }} 个好友{% endif %}{% else %}尚未巡查。每天发送窗口开始前 30 分钟自动巡查一次。{% endif %}
-            </p>
-          </div>
-          <button
-            class="button button-quiet button-sm"
-            type="button"
-            data-patrol-url="/accounts/{{ account.unique_id }}/patrol?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}"
-            data-patrol-status-url="/accounts/{{ account.unique_id }}/patrol/status?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}"
-            data-csrf-token="{{ csrf_token }}"
-            {% if not enabled %}disabled title="账号已停用，巡查只检查启用的账号"{% endif %}
-          >
-            <i data-lucide="shield-check"></i><span>立即巡查</span>
-          </button>
-        </div>
-        <p class="notice-inline" data-patrol-message hidden></p>
-        {% if patrol.has %}
-        {% if patrol.issues or patrol.targets or patrol.reason %}
-        <ul class="patrol-issues" style="margin: 8px 0 0; padding-left: 18px">
-          {% for issue in patrol.issues %}
-          <li data-patrol-issue>{{ issue }}</li>
-          {% endfor %}
-          {% if patrol.reason and not patrol.completed %}
-          <li data-patrol-reason>未完成原因：{{ patrol.reason }}</li>
-          {% endif %}
-          {% for item in patrol.targets %}
-          <li data-patrol-target="{{ item.status }}"><span class="pill {% if item.status == 'found' %}success{% elif item.status == 'missing' %}danger{% else %}warning{% endif %}">{{ item.label }}</span> {{ item.text }}{% if item.problem and item.reason %}<small>（{{ item.reason }}）</small>{% endif %}</li>
-          {% endfor %}
-        </ul>
-        {% endif %}
-        {% endif %}
-      </section>
-      <div class="form-actions" style="padding-top: 14px; border-top: 1px solid var(--line)">
-        <form method="post" action="/accounts/{{ account.unique_id }}/toggle-enabled">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <input type="hidden" name="account_ref" value="{{ account.account_ref }}">
-          <input type="hidden" name="login_generation" value="{{ account.login_generation|default('') }}">
-          <button class="button button-ghost button-sm" type="submit">
-            <i data-lucide="{% if enabled %}pause{% else %}play{% endif %}"></i>
-            <span>{% if enabled %}停用自动发送{% else %}启用自动发送{% endif %}</span>
-          </button>
-        </form>
-        {% if duplicate_count > 1 %}
-        <form
-          method="post"
-          action="/accounts/{{ account.unique_id }}/merge-into"
-          class="form-actions"
-          data-merge-duplicate-form
-          data-confirm-title="合并重复账号"
-          data-confirm="将把“{{ account.username }}”这条记录的目标与发送账本合并到所选账号，然后删除这条重复记录。此操作无法撤销。"
-          data-confirm-accept="确认合并"
-        >
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <input type="hidden" name="account_ref" value="{{ account.account_ref }}">
-          <input type="hidden" name="login_generation" value="{{ account.login_generation|default('') }}">
-          <input type="hidden" name="target_login_generation" value="" data-target-login-generation>
-          <select class="inline-select" name="target_account_ref" aria-label="保留哪个账号" data-target-account-ref>
-            {% for other in accounts %}
-            {% if other.account_ref != account.account_ref and other.username == account.username %}
-            <option value="{{ other.account_ref }}" data-login-generation="{{ other.login_generation|default('') }}">保留 {{ other.username }}（{{ other.unique_id }}）</option>
-            {% endif %}
-            {% endfor %}
-          </select>
-          <button class="button button-ghost button-sm" type="submit"><i data-lucide="combine"></i><span>合并到该账号</span></button>
-        </form>
-        {% endif %}
-        <form
-          method="post"
-          action="/accounts/{{ account.unique_id }}/delete"
-          style="margin-left: auto"
-          data-confirm-title="删除账号"
-          data-confirm="将删除账号“{{ account.username }}”及其目标、发送账本和失败记录。此操作无法撤销。"
-          data-confirm-accept="确认删除"
-        >
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <input type="hidden" name="account_ref" value="{{ account.account_ref }}">
-          <input type="hidden" name="login_generation" value="{{ account.login_generation|default('') }}">
-          <button class="button button-danger button-sm" type="submit"><i data-lucide="trash-2"></i><span>删除账号</span></button>
-        </form>
-      </div>
+        <span class="v4-row-end">
+          <span class="pill {{ session.tone if session.tone else 'info' }}" data-acct-list-badge>{{ (session.label or '会话状态') if enabled else '已停用' }}</span>
+        </span>
+      </button>
+      {% endfor %}
     </div>
-  </details>
-  {% if loop.last and disabled_accounts %}
+    <div class="v4-note neutral" style="margin-top:0">
+      <i data-lucide="shield-check" style="width:15px;height:15px;flex:none;margin-top:2px"></i>
+      <span>目标已绑定平台 UID 与群编号。发送前强制核验当前聊天会话身份，重名好友不会猜选。</span>
     </div>
-  </details>
-  {% endif %}
-  {% endfor %}
-  {% else %}
-  <div class="empty-state">
-    还没有账号。<a href="/login-workspace">去登录页扫码添加</a>第一个抖音账号。
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:0 4px">
+      <a class="section-link" href="/login-workspace#start">添加或登录新账号</a>
+      <button class="button button-quiet button-sm" type="button" data-refresh-all-friends>刷新全部好友</button>
+    </div>
   </div>
-  {% endif %}
+
+  <div class="v4-acct-detail-col">
+    <button type="button" class="v4-acct-back-btn v4-acct-mobile-back" data-acct-mobile-back>‹ 账号列表</button>
+    {% set legacy_anchors = namespace(ids=[]) %}
+    {% set visible_record_refs = ordered_accounts|map(attribute='account_ref')|list %}
+    {% for account in ordered_accounts %}
+    {% set duplicate_count = duplicates.get(account.username, 0) %}
+    {% set enabled = account.enabled|default(true) %}
+    {% set session = session_view(account) if session_view is defined else {} %}
+    {% set plan = (plans|default({})).get(account.account_ref) %}
+    {% set pref = '/preferences/streak?' ~ {'account_ref': account.account_ref}|urlencode %}
+    {% set ident_ids = identity_view(account) %}
+    {% set bindings = binding_summary(account) if binding_summary is defined else {} %}
+    {% set patrol = patrol_view(account) %}
+    <details class="fold v4-acct-panel" id="account-{{ account.account_ref|urlencode }}" open
+      data-acct-panel="{{ account.account_ref }}"
+      data-legacy-id="{{ account.unique_id }}"
+      data-login-card="{{ account.account_ref }}"
+      data-generation="{{ account.login_generation|default('') }}"
+      data-verifying="{{ '1' if (account.login_verification or {}).get('state') == 'verifying' else '0' }}">
+      <summary aria-hidden="true"><span>账号详情</span></summary>
+      <div class="fold-body">
+        {% if account.unique_id not in legacy_anchors.ids and account.unique_id not in visible_record_refs %}
+        <span id="account-{{ account.unique_id|urlencode }}" aria-hidden="true" hidden></span>
+        {% set legacy_anchors.ids = legacy_anchors.ids + [account.unique_id] %}
+        {% endif %}
+
+        <form method="post" action="/accounts/{{ account.unique_id }}/update" class="form-stack account-editor" data-editor-form data-editor-kind="account" data-review-url="/accounts?_anchor=account-{{ account.account_ref|urlencode }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="account_ref" value="{{ account.account_ref }}">
+          <input type="hidden" name="login_generation" value="{{ account.login_generation|default('') }}">
+          <input type="hidden" name="edit_revision" value="{{ account_edit_revision(account) }}">
+
+          <section class="v4-card" style="display:grid;gap:16px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+              <div style="min-width:0">
+                <h2 style="margin:0;font-size:19px;font-weight:700;color:var(--v3-label);overflow-wrap:anywhere" data-account-saved-name>{{ account.username }}</h2>
+                <p class="v4-meta-line" style="margin:4px 0 0">
+                  <span>{% if ident_ids.platform_uid %}平台 UID {{ ident_ids.platform_uid }}{% else %}历史 ID {{ account.unique_id }}（类型未知）{% endif %}{% if ident_ids.display_id %} · 页面 ID {{ ident_ids.display_id }}{% endif %}</span>
+                </p>
+              </div>
+              <div style="display:flex;align-items:center;gap:10px">
+                <span style="font-size:13px;color:var(--v3-label-2)">自动续火花</span>
+                <input type="checkbox" class="v4-switch-input" name="enabled" {% if enabled %}checked{% endif %} aria-label="自动续火花">
+              </div>
+            </div>
+
+            <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+              <span class="pill warning" data-account-draft hidden>未保存</span>
+              <span class="pill {{ session.tone if session.tone else 'info' }}" data-session-status aria-live="polite" {% if not enabled %}hidden{% endif %}>{{ session.label or '待检查' }}</span>
+              <span class="pill warning" data-target-alert {% if not session.target_issue %}hidden{% endif %}>目标需要核对</span>
+              {% if duplicate_count > 1 %}<span class="pill warning">同名账号 {{ duplicate_count }} 个</span>{% endif %}
+              <span class="pill warning" data-account-enabled {% if enabled %}hidden{% endif %}>已停用</span>
+            </div>
+
+            <div class="notice-inline{% if session.tone == 'warning' or session.tone == 'danger' %} warning{% endif %}" data-session-note role="status" {% if not session.hint %}hidden{% endif %}>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+                <span data-session-hint>{{ session.hint }}</span>
+                <span style="display:inline-flex;gap:8px">
+                  <button class="button button-quiet button-sm" type="button" data-retry-login="/accounts/{{ account.unique_id }}/retry-login" data-csrf-token="{{ csrf_token }}" {% if not session.retry %}hidden{% endif %}>重试验证</button>
+                  <a class="button button-primary button-sm" data-relogin-link href="/login-workspace?relogin_ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}#start" {% if not session.relogin %}hidden{% endif %}>重新登录</a>
+                </span>
+              </div>
+            </div>
+
+            <div class="form-grid">
+              <label class="field">
+                <span>显示名称</span>
+                <input type="text" name="username" value="{{ account.username }}">
+              </label>
+              <div class="field">
+                <span>个人发送计划</span>
+                <div class="v4-plan-box">
+                  <span>{{ plan.window if plan else '跟随全局窗口' }}</span>
+                  <a href="{{ pref }}#schedule">调整</a>
+                </div>
+              </div>
+            </div>
+            <div class="sf-msg-inline">
+              <div class="sf-msg-inline-head">
+                <div class="sf-msg-inline-label">
+                  <span>发送文案</span>
+                  <small>{% if plan and plan.mode == 'custom' %}自定义 · {{ plan.customCount }} 条候选{% else %}跟随全局默认{% if plan and plan.displayCount %} · {{ plan.displayCount }} 条变体{% endif %}{% endif %}</small>
+                </div>
+                <a class="button button-quiet button-sm" href="{{ pref }}#messages">编辑文案</a>
+              </div>
+              {% if plan and plan.previewItems %}
+              {% set msgs = plan.previewItems %}
+              {% set show_n = 5 %}
+              <div class="sf-msg-strip" role="list" aria-label="发送文案预览">
+                {% for msg in msgs[:show_n] %}
+                <span class="sf-msg-chip" role="listitem" title="{{ msg.raw }}">
+                  {% if msg.icon %}<i data-lucide="{{ msg.icon }}" aria-hidden="true"></i>{% endif %}
+                  <span>{{ msg.text }}</span>
+                </span>
+                {% endfor %}
+                {% if msgs|length > show_n %}
+                <details class="sf-msg-more">
+                  <summary title="展开其余候选文案">+{{ msgs|length - show_n }} 条</summary>
+                  <div class="sf-msg-more-chips">
+                    {% for msg in msgs[show_n:] %}
+                    <span class="sf-msg-chip" role="listitem" title="{{ msg.raw }}">
+                      {% if msg.icon %}<i data-lucide="{{ msg.icon }}" aria-hidden="true"></i>{% endif %}
+                      <span>{{ msg.text }}</span>
+                    </span>
+                    {% endfor %}
+                  </div>
+                </details>
+                {% endif %}
+              </div>
+              <p class="sf-msg-hint">每次选 1 条发送{% if not plan or plan.mode != 'custom' %} · 节日模板与 [API] 规则按全局设置生效{% endif %}</p>
+              {% else %}
+              <p class="sf-msg-hint">暂未读取到可用文案，可点击右上角「编辑文案」检查。</p>
+              {% endif %}
+            </div>
+            <div class="v4-meta-line">
+              <span>最近检查：<span data-session-time>{% if session.when %}{{ session.when }}（{{ session.source }}）{% else %}暂无记录{% endif %}</span></span>
+              <span>缓存好友 <span data-cache-count>{{ account.friends_cache|default([], true)|length }}</span> 人</span>
+              <a class="section-link" href="/today?{{ {'ref':account.account_ref,'from':'accounts'}|urlencode }}">发送记录</a>
+            </div>
+          </section>
+
+          <section class="v4-card" style="display:grid;gap:12px">
+            <div class="v4-card-head" style="margin-bottom:0">
+              <div>
+                <h3>目标好友与群</h3>
+                <p>勾选好友或群聊后点击保存；发送前会核对会话身份。</p>
+              </div>
+              <div class="v4-seg" role="tablist" aria-label="目标类型">
+                <button type="button" role="tab" data-target-tab="friends" aria-selected="true">好友</button>
+                <button type="button" role="tab" data-target-tab="groups" aria-selected="false">群聊</button>
+              </div>
+            </div>
+
+            <p class="notice-inline{% if bindings.pending %} warning{% endif %}" data-friend-bindings role="status" {% if not bindings.total %}hidden{% endif %} style="margin:0">{{ bindings.text }}</p>
+
+            <div data-target-pane="friends">
+              <div
+                class="friend-picker"
+                data-account-id="{{ account.unique_id }}"
+                data-record-key="{{ account.account_ref }}"
+                data-cache-url="/accounts/{{ account.unique_id }}/picker-cache?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}"
+                data-refresh-url="/accounts/{{ account.unique_id }}/friends/refresh?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}"
+                data-csrf-token="{{ csrf_token }}"
+              >
+                <div class="v4-picker-head">
+                  <div>
+                    <strong>选择目标好友</strong>
+                    <p class="friend-picker-status">
+                      {% if account.friends_cache_updated_at %}好友上次刷新：{{ account.friends_cache_updated_at }}{% if cache_age_label(account.friends_cache_updated_at) %}（{{ cache_age_label(account.friends_cache_updated_at) }}）{% endif %}{% else %}尚未读取好友列表{% endif %}
+                    </p>
+                  </div>
+                  <button class="button button-quiet button-sm friend-refresh-button" type="button">
+                    <i data-lucide="refresh-cw"></i><span>刷新好友列表</span>
+                  </button>
+                </div>
+                <div class="v4-search-wrap">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></svg>
+                  <input class="friend-search-input" type="search" placeholder="搜索好友昵称" aria-label="搜索好友">
+                </div>
+                <p class="friend-picker-summary">已选 0 人</p>
+                <div class="friend-picker-list"></div>
+                <script type="application/json" id="friends-cache-{{ account.account_ref }}">[]</script>
+                <script type="application/json" id="selected-targets-{{ account.account_ref }}">{{ account.targets|default([], true)|tojson }}</script>
+              </div>
+              <details class="field" style="margin-top:12px">
+                <summary>手动补充好友昵称</summary>
+                <label class="field" style="margin-top:8px">
+                  <span>手动补充好友</span>
+                  <textarea class="targets-textarea" name="targets" rows="3" placeholder="每行一个好友昵称；也可在上面的列表中勾选">{% for target in account.targets|default([], true) %}{% if not target.startswith(('群聊：', '群聊:')) %}{{ target }}
+{% endif %}{% endfor %}</textarea>
+                </label>
+              </details>
+            </div>
+
+            <div data-target-pane="groups" hidden>
+              <section class="group-target-editor" data-group-targets="true" aria-labelledby="group-targets-{{ account.account_ref }}">
+                <div class="group-target-editor-heading">
+                  <div>
+                    <strong id="group-targets-{{ account.account_ref }}">群聊目标</strong>
+                    <p class="friend-picker-status" data-group-status>{% if account.group_cache_updated_at %}上次刷新：{{ account.group_cache_updated_at }}{% else %}尚未读取群列表{% endif %}</p>
+                  </div>
+                  <button class="button button-quiet button-sm group-refresh-button" type="button">刷新群列表</button>
+                </div>
+                <div class="group-picker" data-account-id="{{ account.unique_id }}" data-record-key="{{ account.account_ref }}" data-cache-url="/accounts/{{ account.unique_id }}/picker-cache?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}" data-refresh-url="/accounts/{{ account.unique_id }}/groups/refresh?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}" data-csrf-token="{{ csrf_token }}">
+                  <div class="group-picker-notices">{% for target, notice in (account.group_target_notices|default({}, true)).items() %}<span class="pill {% if notice.kind == 'missing' %}danger{% else %}warning{% endif %}">{{ '未找到此群' if notice.kind == 'missing' else '已改名为 ' ~ notice.currentName }}</span>{% endfor %}</div>
+                  <div class="group-picker-list">{% for target, conversation_id in (account.group_target_bindings|default({}, true)).items() %}<label><input type="checkbox" name="group_bind" value="{{ conversation_id }}" checked><span>{{ target|display_name }}（{{ conversation_id }}）</span></label>{% endfor %}</div>
+                  <script type="application/json" id="groups-cache-{{ account.account_ref }}">[]</script>
+                  <script type="application/json" id="group-bindings-{{ account.account_ref }}">{{ account.group_target_bindings|default({}, true)|tojson }}</script>
+                </div>
+                <label class="field">
+                  <span>手动填写群名（未绑定编号，仅支持一屏内的群）</span>
+                  <textarea class="group-targets-textarea" name="group_targets" rows="2" placeholder="每行一个群名称，例如：同名会话">{% for target in account.targets|default([], true) %}{% if target.startswith(('群聊：', '群聊:')) and target not in (account.group_target_bindings|default({}, true)) %}{{ target.removeprefix('群聊：').removeprefix('群聊:') }}
+{% endif %}{% endfor %}</textarea>
+                </label>
+                <p class="group-target-editor-note">群名重复时会拒绝发送，不会猜测选择。好友与群聊分别保存；群火花状态请以发送明细为准。</p>
+              </section>
+            </div>
+
+            <div class="form-actions" style="padding-top:12px;border-top:.5px solid var(--v3-sep);justify-content:space-between">
+              <span class="muted compact">修改目标后需保存才会生效</span>
+              <button class="button button-primary" type="submit" data-editor-save><i data-lucide="check"></i><span data-editor-save-label>保存目标</span></button>
+            </div>
+          </section>
+
+          <section class="v4-card" data-patrol-panel style="display:grid;gap:12px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap">
+              <div>
+                <h3 style="margin:0;font-size:16px">只读巡查与登录</h3>
+                <p style="margin:4px 0 0;font-size:12.5px;color:var(--v3-label-2)" data-patrol-status>只读取页面信息核对好友，不打开聊天、不发任何消息。</p>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <button
+                  class="button button-quiet"
+                  type="button"
+                  data-patrol-url="/accounts/{{ account.unique_id }}/patrol?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}"
+                  data-patrol-status-url="/accounts/{{ account.unique_id }}/patrol/status?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}"
+                  data-csrf-token="{{ csrf_token }}"
+                  {% if not enabled %}disabled title="账号已停用，巡查只检查启用的账号"{% endif %}
+                >
+                  <i data-lucide="shield-check"></i><span>巡查账号</span>
+                </button>
+                <a class="button button-soft" href="/login-workspace?relogin_ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}#start">
+                  <i data-lucide="scan-qr-code"></i><span>重新登录</span>
+                </a>
+              </div>
+            </div>
+            <p class="notice-inline" data-patrol-message hidden style="margin:0"></p>
+            {% if setup_in_progress and (not setup_account_ref or setup_account_ref == account.account_ref) %}
+            {% set account_query = {'account_ref': account.account_ref}|urlencode %}
+            <a class="section-link" href="/setup?{{ account_query }}">继续设置引导</a>
+            {% endif %}
+          </section>
+
+          <section class="v4-card" style="display:grid;gap:10px">
+            <div class="form-actions">
+              <button class="button button-primary button-lg" type="submit" data-editor-save><i data-lucide="check"></i><span data-editor-save-label>保存这个账号</span></button>
+              <span class="muted compact" data-editor-state aria-live="polite"></span>
+            </div>
+            <p class="notice-inline" data-editor-feedback role="status" aria-live="polite" hidden></p>
+            <a class="section-link" href="/accounts?_anchor=account-{{ account.unique_id|urlencode }}" data-editor-review target="_blank" rel="noopener" hidden>在新页核对已保存内容</a>
+          </section>
+        </form>
+
+        <section class="v4-card">
+          <details>
+            <summary style="font-size:13.5px">更多账号操作（启停、合并、删除与巡查历史）</summary>
+            <div style="display:grid;gap:12px;margin-top:12px">
+              <div class="form-actions">
+                <form method="post" action="/accounts/{{ account.unique_id }}/toggle-enabled" style="margin:0">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="account_ref" value="{{ account.account_ref }}">
+                  <input type="hidden" name="login_generation" value="{{ account.login_generation|default('') }}">
+                  <button class="button button-quiet button-sm" type="submit"><i data-lucide="{% if enabled %}pause{% else %}play{% endif %}"></i><span>{% if enabled %}停用自动发送{% else %}启用自动发送{% endif %}</span></button>
+                </form>
+              </div>
+              <div class="v4-stack" style="gap:10px">
+                {% if duplicate_count > 1 %}
+                <form
+                  method="post"
+                  action="/accounts/{{ account.unique_id }}/merge-into"
+                  class="form-stack"
+                  data-merge-duplicate-form
+                  data-confirm-title="合并重复账号"
+                  data-confirm="将把“{{ account.username }}”这条记录的目标与发送账本合并到所选账号，然后删除这条重复记录。此操作无法撤销。"
+                  data-confirm-accept="确认合并"
+                >
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="account_ref" value="{{ account.account_ref }}">
+                  <input type="hidden" name="login_generation" value="{{ account.login_generation|default('') }}">
+                  <input type="hidden" name="target_login_generation" value="" data-target-login-generation>
+                  <select class="inline-select" name="target_account_ref" aria-label="保留哪个账号" data-target-account-ref>
+                    {% for other in accounts %}
+                    {% if other.account_ref != account.account_ref and other.username == account.username %}
+                    <option value="{{ other.account_ref }}" data-login-generation="{{ other.login_generation|default('') }}">保留 {{ other.username }}（{{ other.unique_id }}）</option>
+                    {% endif %}
+                    {% endfor %}
+                  </select>
+                  <button class="button button-quiet button-sm" type="submit"><i data-lucide="combine"></i><span>合并到所选账号</span></button>
+                </form>
+                {% endif %}
+                <form
+                  method="post"
+                  action="/accounts/{{ account.unique_id }}/delete"
+                  data-confirm-title="删除账号"
+                  data-confirm="将删除账号“{{ account.username }}”及其目标、发送账本和失败记录。此操作无法撤销。"
+                  data-confirm-accept="确认删除"
+                >
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="account_ref" value="{{ account.account_ref }}">
+                  <input type="hidden" name="login_generation" value="{{ account.login_generation|default('') }}">
+                  <button class="button button-danger button-sm" type="submit"><i data-lucide="trash-2"></i><span>删除账号（不可撤销）</span></button>
+                </form>
+              </div>
+            </div>
+          </details>
+          <div style="margin-top:6px">
+            {% if (account.account_failure or {}).get('category') == 'browser_dialog_blocked' %}
+            <div class="v4-note warn" style="margin-top:4px;display:block">
+              {% set checked = reviewed_dialog(account) if reviewed_dialog is defined else '' %}
+              {% if checked %}
+              <form method="post" action="/accounts/{{ account.unique_id }}/acknowledge-dialog" class="form-stack" style="margin-top:8px">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="account_ref" value="{{ account.account_ref }}">
+                <input type="hidden" name="login_generation" value="{{ account.login_generation }}">
+                <input type="hidden" name="checked_at" value="{{ checked }}">
+                <label class="check"><input required type="checkbox" name="confirm" value="yes"><span>我已处理抖音页面弹窗并核对了账号</span></label>
+                <button type="submit" class="button button-quiet button-sm">解除弹窗暂停</button>
+              </form>
+              {% else %}
+              <span>请先处理抖音页面弹窗，再点「巡查账号」。检查通过且没有其他安全限制后，可在此确认解除暂停。</span>
+              {% endif %}
+            </div>
+            {% endif %}
+            {% if patrol.has %}
+            <details style="margin-top:8px">
+              <summary>历史巡查记录 · {{ patrol.checkedDisplay or patrol.checkedAt }} · <span data-patrol-conclusion="{{ patrol.conclusion }}">{{ patrol.conclusionLabel }}</span>{% if patrol.friendCount %} · 读到 {{ patrol.friendCount }} 个好友{% endif %}</summary>
+              {% if patrol.issues or patrol.targets or patrol.reason %}
+              <ul class="patrol-issues" style="margin:8px 0 0;padding-left:18px">
+                {% for issue in patrol.issues %}<li data-patrol-issue>{{ issue|display_name }}</li>{% endfor %}
+                {% if patrol.reason and not patrol.completed %}<li data-patrol-reason>未完成原因：{{ patrol.reason }}</li>{% endif %}
+                {% for item in patrol.targets %}
+                <li data-patrol-target="{{ item.status }}"><span class="pill {% if item.status == 'found' %}success{% elif item.status == 'missing' %}danger{% else %}warning{% endif %}">{{ item.label }}</span> {{ item.text|display_name }}{% if item.problem and item.reason %}<small>（{{ item.reason }}）</small>{% endif %}</li>
+                {% endfor %}
+              </ul>
+              {% endif %}
+            </details>
+            {% endif %}
+          </div>
+        </section>
+      </div>
+    </details>
+    {% endfor %}
+  </div>
 </div>
+{% else %}
+<div class="v4-card v4-card-lg" style="text-align:center;padding:44px 24px">
+  <h2 style="margin:0 0 8px;font-size:20px">还没有抖音账号</h2>
+  <p style="margin:0 0 20px;color:var(--v3-label-2);font-size:14px">扫码登录并保存会话后，即可在这里选择好友或群聊目标。</p>
+  <a class="button button-primary button-lg" href="/login-workspace#start">登录并添加第一个账号</a>
+</div>
+{% endif %}
 {% endblock %}

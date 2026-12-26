@@ -16,7 +16,7 @@ class _SessionChanged(ValueError):
     pass
 
 
-def register_passkey_routes(app, store, throttle):
+def register_passkey_routes(app, store, throttle, *, landing=None):
     challenge_throttle = LoginThrottle()
 
     def error(message, status=400):
@@ -93,7 +93,7 @@ def register_passkey_routes(app, store, throttle):
         throttle.record_success(client_ip, identity["username"])
         challenge_throttle.record_success(client_ip, identity["username"])
         issue_session(request, identity["username"], role=identity["role"], account_refs=identity["account_refs"], auth_version=identity["auth_version"])
-        return JSONResponse({"ok": True, "redirect": "/"})
+        return JSONResponse({"ok": True, "redirect": landing(request, identity) if landing else "/"})
 
     @app.post("/account/passkeys/{action}")
     async def manage_passkey(request: Request, action: str):

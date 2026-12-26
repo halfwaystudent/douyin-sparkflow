@@ -1,0 +1,54 @@
+{% extends 'base.html' %}
+{% block nav_key %}{{ 'dashboard' if origin == 'home' else 'records' if origin == 'accounts' else 'me' }}{% endblock %}
+{% block page_key %}today{% endblock %}
+{% block title %}今日发送记录{% endblock %}
+{% block crumb_title %}发送记录{% endblock %}
+{% block page_title %}发送记录{% endblock %}
+{% block page_sub %}<p class="page-sub">今日各目标的发送结果与补发入口；不确定是否送达时请先到抖音核对聊天记录。</p>{% endblock %}
+{% block topbar_actions %}{% endblock %}
+{% block content %}
+<div class="v4-stack" style="max-width:780px">
+{% for row in rows %}
+<section>
+  <div class="v4-sec-head" style="margin-top:0"><h2>{{ row.name }}</h2><span>已确认 {{ row.count }}/{{ row.items_list|length }}</span></div>
+  <div class="v4-list">
+    {% for item in row.items_list %}
+    <div class="v4-row" data-retry-row>
+      <span class="v4-st-ic {{ 'ok' if item.confirmed else 'mute' }}"><i data-lucide="{{ 'check' if item.confirmed else 'clock' }}" aria-hidden="true"></i></span>
+      <span class="v4-row-copy">
+        <b>{{ item.target|display_name }}</b>
+        <small>{{ item.time }}{% if item.reason and not item.confirmed %} · {{ item.reason }}{% endif %}</small>
+      </span>
+      <span class="v4-row-end">
+        <span class="pill {{ 'success' if item.confirmed else 'warning' if item.pending else '' }}">{{ item.label }}</span>
+        {% if item.reason %}
+          <button class="button button-quiet button-sm" type="button" disabled aria-label="{{ item.reason }}，禁止补发">不可补发</button>
+        {% else %}
+          <form method="post" data-confirm-title="确认单独补发" data-confirm="使用「{{ row.name }}」（账号尾号 {{ (row.uid|string)[-4:] }}）的当前模板，仅向「{{ item.target|display_name }}」发送一次。{% if item.pending %}这会提前执行今天的发送。{% endif %}" data-confirm-accept="确认补发" action="/accounts/{{ row.uid|urlencode }}/retry-target" data-lite-retry style="margin:0">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="target" value="{{ item.target }}">
+            <input type="hidden" name="account_ref" value="{{ row.ref }}">
+            <input type="hidden" name="login_generation" value="{{ row.generation }}">
+            <input type="hidden" name="recipient_stamp" value="{{ item.stamp }}">
+            <input type="hidden" name="send_day" value="{{ item.day }}">
+            <input type="hidden" name="lite_origin" value="{{ origin }}">
+            <button class="button button-soft button-sm" disabled type="submit">补发</button>
+          </form>
+        {% endif %}
+      </span>
+    </div>
+    {% else %}<div class="v4-row plain"><span class="v4-row-copy small muted">尚未选择目标</span></div>{% endfor %}
+  </div>
+</section>
+{% else %}
+<div class="v4-card" style="text-align:center;color:var(--v3-label-2)">暂无账号。</div>
+{% endfor %}
+{% if origin == 'me' %}
+<a class="v4-row clickable" href="/ops/send-console" style="background:var(--v3-cell);border-radius:16px">
+  <span class="v4-me-lead"><i data-lucide="list-checks"></i></span>
+  <span class="v4-row-copy"><b>查看详细记录与核验依据</b><small>强确认、仅回执、被拒收与账号阻断明细</small></span>
+  <span class="v4-row-end"><i data-lucide="chevron-right" class="v4-chev"></i></span>
+</a>
+{% endif %}
+</div>
+{% endblock %}

@@ -20,6 +20,11 @@ class BoundRefusalPersistenceTests(unittest.TestCase):
      T._persist_browser_send_failure(account,'friend','synthetic message','send_rejected','synthetic refusal',now.isoformat(timespec='seconds'),server_receipt=receipt,override_sent_unverified=True)
      saved=json.loads(path.read_text())[0];state=S.target_state(saved,'friend',now);failure=S.failure_entry(saved,'friend',now.tzinfo);queue=Q.target_entry(saved,'friend',now)
      self.assertEqual('failed_terminal',state['status']);self.assertEqual('send_rejected',state['lastErrorCategory']);self.assertEqual(receipt,failure['serverReceipt'])
+     if code == 8610:
+      self.assertTrue(S.platform_risk_active(saved, now))
+      self.assertFalse(queue)
+      self.assertFalse(Q.due(saved,'friend',now+timedelta(minutes=45)))
+      continue
      self.assertEqual('waiting',queue['state']);self.assertEqual('refusal',queue['kind']);self.assertEqual(now+timedelta(minutes=45),datetime.fromisoformat(queue['nextAttemptAt']))
      self.assertFalse(Q.due(saved,'friend',now));self.assertTrue(Q.due(saved,'friend',now+timedelta(minutes=45)))
      self.assertEqual(1,len(saved['failure_queue']))

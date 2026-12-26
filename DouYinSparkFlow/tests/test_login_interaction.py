@@ -117,7 +117,10 @@ class InteractionAccessTests(unittest.TestCase):
         self.assertEqual("image/jpeg", response.headers["content-type"])
         self.assertEqual("no-store", response.headers["cache-control"])
         page = self.alice.get("/login-workspace").text
-        self.assertIn("data-login-interaction", page)
+        self.assertIn("data-browser-open", page)
+        manual = self.alice.get("/manual-login")
+        self.assertEqual(200, manual.status_code)
+        self.assertIn("data-login-interaction", manual.text)
         self.assertNotIn("<iframe", page)
 
     def test_csrf_other_users_and_stale_tickets_are_rejected_before_upstream(self):

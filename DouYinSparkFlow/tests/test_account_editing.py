@@ -33,6 +33,8 @@ class AccountEditingTests(unittest.TestCase):
         self.assertEqual(1, first.json()["account"]["target_count"])
         self.assertEqual("我的账号", first.json()["account"]["username"])
         self.assertNotIn("cookies", first.json()["account"])
+        self.assertEqual(1, first.json()["account"]["bindings"]["pending"])
+        self.assertIn("未获取好友 UID", first.json()["message"])
         second = self.save(revision=first.json()["edit_revision"], targets="另一个好友")
         self.assertEqual(200, second.status_code)
         self.assertEqual(["另一个好友"], self.account()["targets"])

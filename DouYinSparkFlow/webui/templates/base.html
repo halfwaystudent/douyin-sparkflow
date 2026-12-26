@@ -1,23 +1,41 @@
 {% set current_nav %}{% block nav_key %}dashboard{% endblock %}{% endset %}
 {% set nav = current_nav|trim %}
-{% set nav_attention = (ops.send_console.summary.today_attention_targets if ops is defined and ops and ops.send_console is defined else 0) or 0 %}
+{% set nav_attention = (ops.send_console.summary.today_attention_targets if ops is defined and ops and ops.send_console is defined and ops.send_console.summary is defined else 0) or 0 %}
+{% set req_path = request.url.path if (request is defined and request and request.url is defined and request.url) else '/' %}
+{% set qp_from = request.query_params.get('from', '') if (request is defined and request and request.query_params is defined) else '' %}
+{% set qp_ref = request.query_params.get('ref', '') if (request is defined and request and request.query_params is defined) else '' %}
+{% set me_sub_paths = ['/settings', '/templates', '/preferences/streak', '/ops/logs', '/ops/send-console'] %}
+{% set is_me_sub = req_path in me_sub_paths or req_path.startswith('/settings/') or req_path.startswith('/me/') %}
+{% set back_url = '' %}
+{% set back_label = '返回我的' %}
+{% if req_path == '/today' %}
+  {% if qp_from == 'me' %}
+    {% set back_url = '/me' %}{% set back_label = '返回我的' %}
+  {% elif qp_from == 'accounts' %}
+    {% set back_url = '/accounts' + ('?_anchor=account-' + (qp_ref|urlencode) if qp_ref else '') %}
+    {% set back_label = '返回账号' %}
+  {% else %}
+    {% set back_url = '/' %}{% set back_label = '返回首页' %}
+  {% endif %}
+{% elif is_me_sub %}
+  {% set back_url = '/me' %}{% set back_label = '返回我的' %}
+{% endif %}
+{% set active_key = 'me' if (is_me_sub or nav in ['me', 'settings', 'personal_streak', 'library']) else ('accounts' if nav == 'accounts' else ('login' if req_path == '/login-workspace' else ('send' if nav == 'send_console' else 'home'))) %}
+{% set crumb_default = '首页' if active_key == 'home' else ('账号' if active_key == 'accounts' else ('登录工作区' if req_path == '/login-workspace' else ('我的' if req_path == '/me' else ('通用模板' if req_path == '/templates' else ('我的发送偏好' if req_path == '/preferences/streak' else ('今日记录' if req_path == '/today' else ('运行日志' if req_path == '/ops/logs' else ('发送明细' if req_path == '/ops/send-console' else ('设置' if req_path == '/settings' else '我的'))))))))) %}
 <!doctype html>
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cut">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" content="#F5F2EE" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#141110" media="(prefers-color-scheme: dark)">
     <title>{% block title %}续火花{% endblock %} · SparkFlow</title>
     <script>
-      // Runs before first paint: a stored choice wins, otherwise follow the system.
       (function () {
-        var stored = null;
-        try { stored = localStorage.getItem("sparkflow-theme"); } catch (e) {}
-        var theme = stored === "light" || stored === "dark"
-          ? stored
-          : (window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-        document.documentElement.dataset.theme = theme;
-        // Old single-page bookmarks pointed at anchors on "/".
+        try { localStorage.removeItem("sparkflow-theme"); } catch (e) {}
+        var dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
         var legacy = {
           "#account-management": "/accounts",
           "#interactive-login-section": "/login-workspace",
@@ -33,66 +51,40 @@
       })();
     </script>
     <link rel="stylesheet" href="{{ asset_url('app.css') }}">
+    <link rel="stylesheet" href="{{ asset_url('console.css') }}">
+    <link rel="stylesheet" href="{{ asset_url('lite.css') }}">
+    <link rel="stylesheet" href="{{ asset_url('v3-ui.css') }}">
+    <link rel="stylesheet" href="{{ asset_url('v4-ui.css') }}">
   </head>
-  <body data-page="{% block page_key %}dashboard{% endblock %}">
-    <div class="shell">
-      <aside class="rail" aria-label="主导航">
-        <a class="brand" href="/">
-          <span class="brand-mark"><i data-lucide="flame"></i></span>
+  <body class="{% block body_class %}{% endblock %}" data-page="{% block page_key %}dashboard{% endblock %}">
+    {% macro icon_svg(name) %}<i data-lucide="{{ name }}" aria-hidden="true"></i>{% endmacro %}
+    <div class="v3-shell">
+      <aside class="v3-sidebar glass" aria-label="侧边导航">
+        <a class="v3-brand" href="/">
+          <svg width="26" height="31" viewBox="0 0 32 38" aria-hidden="true"><path fill="#ff6025" d="M16 0C18 12 3 12 8 23Q3 21 3 14C-5 31 11 42 23 35Q38 27 27 11Q27 17 24 17Q26 7 16 0"/><path fill="#ffcc4c" d="M17 16Q17 22 11 26C3 38 26 41 23 27Q22 21 17 16"/></svg>
           <span>续火花<small>SparkFlow</small></span>
         </a>
-        <nav class="nav">
-          <a class="nav-item {% if nav == 'dashboard' %}active{% endif %}" href="/"><i data-lucide="sun"></i><span>今日</span></a>
-          <a class="nav-item {% if nav == 'send_console' %}active{% endif %}" href="/ops/send-console">
-            <i data-lucide="list-checks"></i><span>发送明细</span>
-            <span class="nav-badge" data-nav-attention {% if not nav_attention %}hidden{% endif %}>{{ nav_attention }}</span>
-          </a>
-          <a class="nav-item {% if nav == 'accounts' %}active{% endif %}" href="/accounts"><i data-lucide="users"></i><span>账号</span></a>
-          <a class="nav-item {% if nav == 'login_workspace' %}active{% endif %}" href="/login-workspace"><i data-lucide="scan-qr-code"></i><span>登录</span></a>
-          <div class="nav-label">{% if is_admin %}管理{% else %}个人{% endif %}</div>
-          <a class="nav-item {% if nav == 'personal_streak' %}active{% endif %}" href="/preferences/streak"><i data-lucide="clock"></i><span>我的续火花</span></a>
-          <a class="nav-item {% if nav == 'settings' %}active{% endif %}" href="/settings"><i data-lucide="sliders-horizontal"></i><span>{% if is_admin %}设置{% else %}修改密码{% endif %}</span></a>
-          <a class="nav-item" href="/setup"><i data-lucide="route"></i><span>使用引导</span></a>
-          {% if is_admin %}
-          <a class="nav-item {% if nav == 'logs' %}active{% endif %}" href="/ops/logs"><i data-lucide="scroll-text"></i><span>运行日志</span></a>
-          {% endif %}
-        </nav>
-        <div class="rail-foot">
-          <div class="who">
-            <span class="who-avatar">{{ (current_user or "A")[:1] }}</span>
-            <span class="who-copy"><strong>{{ current_user or "未登录" }}</strong><small>{% if is_admin %}管理员{% else %}普通用户{% endif %}</small></span>
-            <button class="icon-button" type="button" data-theme-toggle aria-label="切换深浅色" title="切换深浅色">
-              <i data-lucide="moon" class="theme-light-icon"></i>
-              <i data-lucide="sun" class="theme-dark-icon"></i>
-            </button>
-          </div>
-          <form method="post" action="/logout">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <button class="button button-ghost button-sm button-block" type="submit"><i data-lucide="log-out"></i><span>退出登录</span></button>
-          </form>
-        </div>
+        <div class="v3-side-group">我的</div>
+        <a class="v3-side-link {{ 'active' if active_key == 'home' }}" href="/" aria-current="{{ 'page' if active_key == 'home' else 'false' }}">{{ icon_svg('flame') }}<span>首页</span></a>
+        <a class="v3-side-link {{ 'active' if active_key == 'accounts' }}" href="/accounts" aria-current="{{ 'page' if active_key == 'accounts' else 'false' }}">{{ icon_svg('users') }}<span>账号</span></a>
+        <a class="v3-side-link {{ 'active' if active_key == 'login' }}" href="/login-workspace" aria-current="{{ 'page' if active_key == 'login' else 'false' }}">{{ icon_svg('scan-qr-code') }}<span>登录工作区</span></a>
+        <a class="v3-side-link {{ 'active' if active_key == 'me' and nav != 'send_console' }}" href="/me" aria-current="{{ 'page' if (active_key == 'me' and nav != 'send_console') else 'false' }}">{{ icon_svg('users-round') }}<span>我的</span></a>
+        {% if is_admin %}
+        <div class="v3-side-group">管理</div>
+        <a class="v3-side-link {{ 'active' if nav == 'send_console' }}" href="/ops/send-console">{{ icon_svg('list-checks') }}<span>发送明细</span>{% if nav_attention %}<em class="v3-badge-warn">{{ nav_attention }}</em>{% endif %}</a>
+        <a class="v3-side-link {{ 'active' if nav == 'logs' }}" href="/ops/logs">{{ icon_svg('scroll-text') }}<span>运行日志</span></a>
+        {% endif %}
       </aside>
-
-      <div class="main">
-        <header class="mobile-top">
-          <a class="brand" href="/"><span class="brand-mark"><i data-lucide="flame"></i></span><span>续火花</span></a>
-          <div class="mobile-top-actions">
-            <a class="icon-button" href="/setup" aria-label="使用引导" title="使用引导"><i data-lucide="circle-help"></i></a>
-            {% if is_admin %}
-            <a class="icon-button" href="/ops/logs" aria-label="运行日志" title="运行日志"><i data-lucide="scroll-text"></i></a>
-            {% endif %}
-            <button class="icon-button" type="button" data-theme-toggle aria-label="切换深浅色" title="切换深浅色">
-              <i data-lucide="moon" class="theme-light-icon"></i>
-              <i data-lucide="sun" class="theme-dark-icon"></i>
-            </button>
-            <form method="post" action="/logout">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button class="icon-button" type="submit" aria-label="退出登录" title="退出登录"><i data-lucide="log-out"></i></button>
-            </form>
-          </div>
+      <div class="v3-main">
+        <header class="v3-topbar glass">
+          <div class="v3-crumb"><a href="/">续火花</a><span>/</span><strong>{% block crumb_title %}{{ crumb_default }}{% endblock %}</strong></div>
+          <time class="v3-top-date lite-date"></time>
         </header>
-
-        <main class="page">
+        <main class="page v3-page">
+          {% if back_url %}
+          <div class="v3-back-row"><a class="v3-back-link" href="{{ back_url }}">‹ {{ back_label }}</a></div>
+          {% endif %}
+          {% block page_header %}
           <header class="page-head">
             <div class="page-head-copy">
               <div class="eyebrow">{% block eyebrow %}{% endblock %}</div>
@@ -101,27 +93,23 @@
             </div>
             <div class="actions">{% block topbar_actions %}{% endblock %}</div>
           </header>
-
+          {% endblock %}
           {% if flash %}
           <div class="flash flash-{{ flash.level }}" role="status">{{ flash.message }}</div>
           {% endif %}
-
-          {% if setup_in_progress and request.url.path != '/setup' %}
-          <p class="callout"><span>完成当前操作后，返回引导继续下一步。</span><a class="button button-quiet button-sm" href="/setup">返回引导</a></p>
+          {% if setup_in_progress|default(false) and req_path != '/setup' %}
+          <p class="callout"><span>完成当前操作后，返回引导继续下一步。</span><a class="button button-quiet button-sm" href="/setup{% if setup_account_ref|default('') %}?{{ {'account_ref': setup_account_ref|default('')}|urlencode }}{% endif %}">返回引导</a></p>
           {% endif %}
           {% block content %}{% endblock %}
         </main>
       </div>
     </div>
-
-    <nav class="tabbar" aria-label="底部导航">
-      <a class="{% if nav == 'dashboard' %}active{% endif %}" href="/"><i data-lucide="sun"></i>今日</a>
-      <a class="{% if nav == 'send_console' %}active{% endif %}" href="/ops/send-console"><i data-lucide="list-checks"></i>明细<span class="nav-badge" data-nav-attention {% if not nav_attention %}hidden{% endif %}>{{ nav_attention }}</span></a>
-      <a class="{% if nav == 'accounts' %}active{% endif %}" href="/accounts"><i data-lucide="users"></i>账号</a>
-      <a class="{% if nav == 'login_workspace' %}active{% endif %}" href="/login-workspace"><i data-lucide="scan-qr-code"></i>登录</a>
-      <a class="{% if nav in ['settings', 'logs'] %}active{% endif %}" href="/settings"><i data-lucide="sliders-horizontal"></i>{% if is_admin %}设置{% else %}密码{% endif %}</a>
+    <nav class="tabbar v3-tabbar glass" aria-label="底部导航">
+      <a class="{{ 'active' if active_key == 'home' }}" href="/" aria-current="{{ 'page' if active_key == 'home' else 'false' }}">{{ icon_svg('flame') }}<span>首页</span></a>
+      <a class="{{ 'active' if active_key == 'accounts' }}" href="/accounts" aria-current="{{ 'page' if active_key == 'accounts' else 'false' }}">{{ icon_svg('users') }}<span>账号</span></a>
+      {% if is_admin %}<a class="{{ 'active' if nav == 'send_console' }}" href="/ops/send-console">{{ icon_svg('list-checks') }}<span>明细</span></a>{% endif %}
+      <a class="{{ 'active' if active_key == 'me' and nav != 'send_console' }}" href="/me" aria-current="{{ 'page' if (active_key == 'me' and nav != 'send_console') else 'false' }}">{{ icon_svg('users-round') }}<span>我的</span></a>
     </nav>
-
     <dialog class="confirm-dialog" id="confirm-dialog" aria-labelledby="confirm-title">
       <div class="confirm-icon"><i data-lucide="triangle-alert"></i></div>
       <h2 id="confirm-title">确认操作</h2>
@@ -131,11 +119,26 @@
         <button class="button button-danger" type="button" data-confirm-accept>确认执行</button>
       </div>
     </dialog>
-
+    <div id="sf-task-card" class="v3-task-card" hidden aria-live="polite" role="status">
+      <div class="v3-task-card-head">
+        <span class="v3-task-dot" aria-hidden="true"></span>
+        <strong data-task-title>后台正在发送</strong>
+        <button type="button" class="v3-task-close" data-task-close aria-label="关闭状态提示">×</button>
+      </div>
+      <p class="v3-task-sub" data-task-sub></p>
+    </div>
     <script async src="{{ asset_url('icons.js') }}" data-icon-library></script>
     <script defer src="{{ asset_url('app-shell.js') }}"></script>
-    {% if nav == 'accounts' %}<script defer src="{{ asset_url('account-pickers.js') }}"></script>{% endif %}
-    {% if nav == 'login_workspace' %}<script defer src="{{ asset_url('login-workspace.js') }}"></script>{% endif %}
+    <script defer src="{{ asset_url('v4-ui.js') }}"></script>
+    <script defer src="{{ asset_url('console.js') }}"></script>
+    <script defer src="{{ asset_url('task-status.js') }}"></script>
+    {% if nav == 'dashboard' %}<script defer src="{{ asset_url('today-v3.js') }}"></script>{% endif %}
+    {% if nav == 'accounts' %}<script defer src="{{ asset_url('account-pickers.js') }}"></script><script defer src="{{ asset_url('accounts-v4.js') }}"></script>{% endif %}
+    {% if nav == 'login_workspace' %}
+    <script defer src="{{ asset_url('login-workspace.js') }}"></script>
+    <script defer src="{{ asset_url('login-interaction.js') }}"></script>
+    <script defer src="{{ asset_url('login-workspace-v4.js') }}"></script>
+    {% endif %}
     {% if nav == 'settings' %}<script defer src="{{ asset_url('passkeys.js') }}"></script>
     <script defer src="{{ asset_url('auth-forms.js') }}"></script>{% endif %}
     {% if nav in ['accounts', 'personal_streak'] %}<script defer src="{{ asset_url('editing.js') }}"></script>{% endif %}

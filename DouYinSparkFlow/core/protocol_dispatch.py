@@ -427,14 +427,14 @@ def _mark_protocol_targets_in_flight(user, run_id, *, allow_retry=False):
 
     now = datetime.now(timezone.utc)
     personal_scope = user.get("_personal_scope")
-    if not recovery_queue.allowed_now(now):
+    if not personal_streak.unified_schedule_enabled() and not recovery_queue.allowed_now(now):
         return []
     if isinstance(personal_scope, dict):
         # Legacy global schedules carry a live authorization scope but no
         # personal profile timezone.  Preserve their global quota policy only
         # after revalidating the mapping; a forged legacy marker must not skip
         # the ownership check.
-        if personal_scope.get("legacy_global_schedule"):
+        if personal_scope.get('legacy_global_schedule') or personal_scope.get('admin_global_schedule'):
             if not personal_streak.authorized(user):
                 return []
             schedule_timezone = None
@@ -465,7 +465,7 @@ def _mark_protocol_targets_in_flight(user, run_id, *, allow_retry=False):
 
     def mutate(accounts):
         matched = streak_state.find_matching_account(accounts, user)
-        if matched is None:
+        if matched is None or streak_state.platform_risk_active(matched, now):
             return ([], []), False
         claimed_targets = []
         reserved_targets = []
@@ -636,12 +636,12 @@ def _build_protocol_command():
 def _run_protocol_for_user(user, messages_by_target, dry_run, send_strategy):
     if send_pause.should_pause_sending():
         return {"ok": False, "sent": [], "resolved": [], "unresolved": [], "runner": "sending-paused"}
-    from core import recovery_queue, automatic_recovery, tasks
+    from core import recovery_queue, automatic_recovery, personal_streak, tasks
     if (user.get(automatic_recovery.TICKET)
             or (recovery_queue.enabled() and tasks._is_global_recovery_context())):
         return {"ok": False, "sent": [], "resolved": [], "unresolved": [], "runner": "recovery-browser-only"}
     now = datetime.now(timezone.utc)
-    if not recovery_queue.allowed_now(now):
+    if not personal_streak.unified_schedule_enabled() and not recovery_queue.allowed_now(now):
         return {"ok": False, "sent": [], "resolved": [], "unresolved": [], "runner": "recovery-window-closed"}
     (
         command,
@@ -743,6 +743,14 @@ async def run_protocol_tasks(config, accounts, message_builder, run_id="", *, al
             for effective, group in groups:
                 results.extend(await run_protocol_tasks(effective, group, message_builder, run_id, allow_retry=allow_retry))
             return results
+    from core import interactive_emoji
+    if interactive_emoji.configured(config):
+        # Manual single-target calls can enter directly via the protocol route.
+        # Never serialize a native emoji marker as protocol text.
+        if not config.get('protocolDryRun'):
+            from core.tasks import run_browser_tasks
+            await run_browser_tasks(config, accounts, run_id=run_id, allow_retry=allow_retry)
+        return []
     del message_builder
 
     dry_run = bool(config.get("protocolDryRun", False))
@@ -757,7 +765,7 @@ async def run_protocol_tasks(config, accounts, message_builder, run_id="", *, al
             claimed_personal_job = bool(
                 (user.get("_personal_scope") or {}).get("claim")
             )
-            if not recovery_queue.allowed_now(datetime.now(timezone.utc)):
+            if not personal_streak.unified_schedule_enabled() and not recovery_queue.allowed_now(datetime.now(timezone.utc)):
                 return {"ok": False, "sent": [], "resolved": [], "unresolved": [], "runner": "recovery-window-closed"}
             if not personal_streak.authorized(user):
                 return {"ok": False, "sent": [], "resolved": [], "unresolved": [], "runner": "ownership-changed"}
@@ -779,7 +787,7 @@ async def run_protocol_tasks(config, accounts, message_builder, run_id="", *, al
 
             if claimed_personal_job and not personal_streak.within_send_window(user):
                 return {"ok": False, "sent": [], "resolved": [], "unresolved": [], "runner": "personal-window-closed"}
-            if not recovery_queue.allowed_now(datetime.now(timezone.utc)):
+            if not personal_streak.unified_schedule_enabled() and not recovery_queue.allowed_now(datetime.now(timezone.utc)):
                 return {"ok": False, "sent": [], "resolved": [], "unresolved": [], "runner": "recovery-window-closed"}
             logger.info("Starting protocol sender for %s", user.get("username", "unknown"))
             if run_id and not dry_run:

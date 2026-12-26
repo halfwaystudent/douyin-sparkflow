@@ -1,0 +1,62 @@
+{% extends 'base.html' %}
+{% block nav_key %}me{% endblock %}
+{% block page_key %}me{% endblock %}
+{% block title %}我的{% endblock %}
+{% block page_title %}我的{% endblock %}
+{% block page_sub %}<p class="page-sub">外观跟随系统自动切换，无需在应用里单独设置。</p>{% endblock %}
+{% macro me_row(url, icon, title, extra='') %}
+<a class="v4-row clickable" href="{{ url }}">
+  <span class="v4-me-lead"><i data-lucide="{{ icon }}" aria-hidden="true"></i></span>
+  <span class="v4-row-copy"><b>{{ title }}</b></span>
+  <span class="v4-row-end">{% if extra %}<span style="color:var(--v3-label-2);font-size:13px">{{ extra }}</span>{% endif %}<i data-lucide="chevron-right" class="v4-chev" aria-hidden="true"></i></span>
+</a>
+{% endmacro %}
+{% block content %}
+<div style="max-width:680px">
+  <div style="display:flex;align-items:center;gap:14px;margin-bottom:8px">
+    <span class="v4-avatar" style="width:54px;height:54px;font-size:22px">{{ (current_user or '我')[:1] }}</span>
+    <div>
+      <h2 style="margin:0;font-size:21px;font-weight:700;color:var(--v3-label)">{{ current_user }}</h2>
+      <p style="margin:3px 0 0;color:var(--v3-label-2);font-size:13px">{{ '管理员' if is_admin else '普通成员' }}{{ ' · Passkey 已开启' if passkeys_enabled else '' }}</p>
+    </div>
+  </div>
+
+  <div class="v4-sec-head"><h2>内容与记录</h2></div>
+  <div class="v4-list">
+    {{ me_row('/me/templates', 'message-circle-heart', '通用模板', (me_info.variant_count|string + ' 条文案变体') if (me_info is defined and me_info.variant_count is defined) else '') }}
+    {% if is_admin %}
+    {{ me_row('/me/notify', 'bell', '消息通知', ('已开启' if me_info.notify_enabled else '未开启') if (me_info is defined and me_info.notify_enabled is defined) else '') }}
+    {% endif %}
+    {{ me_row('/ops/send-console' if is_admin else '/today?from=me', 'clock', '发送记录', ('今日 ' ~ me_info.confirmed ~ '/' ~ me_info.total) if (me_info is defined and me_info.total is defined) else '') }}
+    {{ me_row('/preferences/streak', 'calendar-clock', '我的发送偏好', (me_info.daily_schedule or '跟随全局') if (me_info is defined and me_info.daily_schedule is defined) else '') }}
+  </div>
+
+  <div class="v4-sec-head"><h2>{{ '管理设置' if is_admin else '个人设置' }}</h2></div>
+  <div class="v4-list">
+    {% if is_admin %}
+    {{ me_row('/me/users', 'users', '成员管理', (me_info.web_user_count|string + ' 位普通成员') if (me_info is defined and me_info.web_user_count is defined) else '') }}
+    {{ me_row('/me/users#registration', 'user-plus', '注册与邀请', '') }}
+    {{ me_row('/me/schedule', 'calendar-clock', '全局发送设置', (me_info.daily_schedule or '未配置') if (me_info is defined and me_info.daily_schedule is defined) else '') }}
+    {% endif %}
+    {{ me_row('/me/security', 'shield-check', '登录安全', 'Passkey · 密码' if passkeys_enabled else '密码') }}
+  </div>
+
+  {% if is_admin %}
+  <div class="v4-sec-head"><h2>高级设置</h2></div>
+  <div class="v4-list">
+    {{ me_row('/me/templates', 'message-circle-heart', '默认消息与节奏', '') }}
+    {{ me_row('/me/ops', 'send', '调度状态与手动操作', ('任务运行中' if me_info.task_running else '空闲') if (me_info is defined and me_info.task_running is defined) else '') }}
+    {{ me_row('/me/system', 'server-cog', '系统参数与密码', '') }}
+    {{ me_row('/ops/logs', 'scroll-text', '运行日志', '') }}
+  </div>
+  {% endif %}
+
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-top:22px;padding:0 4px;gap:12px;flex-wrap:wrap">
+    <a href="/setup" style="font-size:13.5px;font-weight:600;color:var(--v3-accent-text);text-decoration:none">查看使用引导</a>
+    <form method="post" action="/logout" data-confirm="确定退出当前会话？" style="margin:0">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="button button-quiet v4-btn-danger-text" type="submit">退出登录</button>
+    </form>
+  </div>
+</div>
+{% endblock %}

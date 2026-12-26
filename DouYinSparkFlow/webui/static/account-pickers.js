@@ -3,6 +3,10 @@
     try { return JSON.parse(document.getElementById(id)?.textContent || JSON.stringify(fallback)); }
     catch { return fallback; }
   };
+  const cleanPickerLabel = (value) => {
+    const s = String(value || '').replace(/[\uE000-\uF8FF\u{F0000}-\u{10FFFF}\uFFFD\u200B\uFEFF]/gu, '').trim();
+    return s || (value ? '好友(表情昵称)' : '');
+  };
   const delay = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
 
   const refreshController = ({ button, status, url, csrf, apply, progress, autoCheck = true }) => {
@@ -263,6 +267,14 @@
     check();
   };
 
+  document.addEventListener("friend-bindings", (event) => {
+    const status = event.target.closest("details.fold")?.querySelector("[data-friend-bindings]");
+    if (!status || !event.detail) return;
+    status.textContent = event.detail.text || "";
+    status.hidden = !event.detail.total;
+    status.classList.toggle("warning", Boolean(event.detail.pending));
+  });
+
   document.querySelectorAll(".friend-picker").forEach((picker) => {
     let refresh = null;
     const initialize = (autoCheck = true) => {
@@ -274,6 +286,15 @@
       const list = picker.querySelector(".friend-picker-list");
       const summary = picker.querySelector(".friend-picker-summary");
       let friends = parseJson(`friends-cache-${recordKey}`);
+      let labelByKey = Object.create(null);
+      const applyLabels = (items) => {
+        labelByKey = Object.create(null);
+        if (Array.isArray(items)) {
+          for (const it of items) {
+            if (it && typeof it.key === "string") labelByKey[it.key] = String(it.label || it.key);
+          }
+        }
+      };
       const isGroupTarget = (value) => /^群聊[:：]/.test(String(value || "").trim());
       let selected = new Set(parseJson(`selected-targets-${recordKey}`).filter((target) => !isGroupTarget(target)));
       let lastRender = "", searchTimer = null, visibleCount = 100;
@@ -304,7 +325,7 @@
           const label = document.createElement("label");
           label.className = `friend-option${selected.has(name) ? " selected" : ""}`;
           const text = document.createElement("span");
-          text.textContent = name;
+          text.textContent = labelByKey[name] || cleanPickerLabel(name);
           const checkbox = document.createElement("input");
           checkbox.type = "checkbox";
           checkbox.checked = selected.has(name);
@@ -336,11 +357,17 @@
       refresh = refreshController({
         button: picker.querySelector(".friend-refresh-button"), status: picker.querySelector(".friend-picker-status"),
         url: picker.dataset.refreshUrl, csrf: picker.dataset.csrfToken,
-        apply: (job) => { finishCache(); friends = job.friends || friends; render(); },
+        apply: (job) => {
+          finishCache();
+          friends = job.friends || friends;
+          applyLabels(job.friendItems);
+          picker.dispatchEvent(new CustomEvent("friend-bindings", {bubbles: true, detail: job.identity?.bindings}));
+          render();
+        },
         progress: (job) => job.stage === "collecting" ? `正在读取好友列表…已采集 ${job.collected || 0} 个` : "正在启动并读取好友列表…",
         autoCheck,
       });
-      finishCache = mountCache(picker, (data) => { friends = data.friends || []; render(); });
+      finishCache = mountCache(picker, (data) => { friends = data.friends || []; applyLabels(data.friendItems); render(); });
       return refresh;
     };
     picker.refreshFriends = () => initialize(false)(true);

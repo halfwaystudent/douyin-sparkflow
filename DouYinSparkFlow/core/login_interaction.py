@@ -3,7 +3,10 @@
 import asyncio
 import hmac
 import math
-from urllib.parse import urlsplit
+import re
+from urllib.error import URLError
+from urllib.parse import urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 LOGIN_DOMAINS = (
@@ -37,6 +40,58 @@ def allowed_login_url(url, *, resource=False):
         return False
 
 
+# The main-site message panel loads JS/CSS from a separate public CDN.
+# Limit the exception to observed static asset paths and resource types.
+_PCIM_CDN = 'lf3-social.iesdouyin.com'
+_PCIM_ASSET_PATH = re.compile(
+    r'/obj/douyin-social-cdn/pcim/(?:static/(?:js|css)/(?:async/)?)?[A-Za-z0-9._-]+\.(?:js|css)'
+)
+
+
+def allowed_pcim_asset(url, *, method, resource_type, initiator_url, redirect=False):
+    if redirect or method != 'GET' or resource_type not in {'script', 'stylesheet'}:
+        return False
+    try:
+        target = urlsplit(url)
+        initiator = urlsplit(initiator_url)
+        return bool(
+            target.scheme == 'https' and target.hostname == _PCIM_CDN
+            and target.port in {None, 443} and not target.username and not target.password
+            and '..' not in target.path and _PCIM_ASSET_PATH.fullmatch(target.path)
+            and target.path.endswith('.js' if resource_type == 'script' else '.css')
+            and initiator.scheme == 'https' and initiator.hostname == 'www.douyin.com'
+            and initiator.port in {None, 443} and not initiator.username and not initiator.password
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _get_pcim_asset(url, *, resource_type):
+    # Use a separate, cookieless client: BrowserContext requests automatically
+    # share cookies and could accept Set-Cookie even when fulfillment strips it.
+    opener = build_opener(ProxyHandler({}), _NoRedirect())
+    limit = 8 * 1024 * 1024
+    try:
+        req = Request(url, headers={'Accept-Encoding': 'identity', 'Origin': 'https://www.douyin.com'})
+        with opener.open(req, timeout=6) as response:
+            mime = response.headers.get_content_type()
+            permitted = ({'application/javascript', 'text/javascript', 'application/x-javascript'}
+                         if resource_type == 'script' else {'text/css'})
+            if response.status != 200 or mime not in permitted or response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
+                return None
+            data = response.read(limit + 1)
+            if len(data) > limit:
+                return None
+            return mime, data
+    except (URLError, OSError, ValueError):
+        return None
+
+
 def _number(value, low, high):
     if isinstance(value, bool) or not isinstance(value, (float, int)):
         raise InteractionError("无效的操作坐标")
@@ -47,6 +102,7 @@ def _number(value, low, high):
 
 class LoginInteraction:
     def __init__(self):
+        self.phone_filled = False
         self.token = ""
         self.context = None
 
@@ -71,8 +127,26 @@ class LoginInteraction:
                     main_navigation = True
                 if allowed_login_url(request.url, resource=not main_navigation):
                     await route.fallback()
-                else:
-                    await route.abort()
+                    return
+                if not main_navigation:
+                    try:
+                        candidate = allowed_pcim_asset(
+                            request.url, method=request.method, resource_type=request.resource_type,
+                            initiator_url=request.frame.url, redirect=request.redirected_from is not None,
+                        )
+                    except Exception:  # no attributable frame; fail closed
+                        candidate = False
+                    if candidate:
+                        url = urlunsplit(('https', _PCIM_CDN, urlsplit(request.url).path, '', ''))
+                        asset = await asyncio.to_thread(_get_pcim_asset, url, resource_type=request.resource_type)
+                        if asset is not None:
+                            mime, data = asset
+                            await route.fulfill(status=200, body=data, headers={
+                                'Content-Type': mime, 'X-Content-Type-Options': 'nosniff',
+                                'Access-Control-Allow-Origin': 'https://www.douyin.com',
+                            })
+                            return
+                await route.abort()
 
             await context.route("**/*", guard)
             async def websocket_guard(route):
@@ -93,6 +167,8 @@ class LoginInteraction:
                 page_created(page)
             context.on("page", page_created)
         self.context = context
+        if not self.owns(token):
+            self.phone_filled = False
         self.token = token
 
     def check(self, token, page):
@@ -109,12 +185,82 @@ class LoginInteraction:
             raise InteractionError("登录窗口画面过大，请稍后重试", 503)
         return data
 
+    async def _editable(self, page):
+        for frame in page.frames:
+            if allowed_login_url(frame.url) and await frame.evaluate("""() => {
+                const el = document.activeElement;
+                return document.hasFocus() && el && (el.isContentEditable ||
+                    (el.matches('input,textarea') && !el.disabled && !el.readOnly &&
+                     ['text','password','tel','email','number','search','url','textarea'].includes(el.type)));
+            }"""):
+                return True
+        return False
+
+    async def _qr_verification(self, token, page, action):
+        phone = action.get("phone", "")
+        if set(action) - {"type", "phone"} or ("phone" in action and (
+            not isinstance(phone, str) or not re.fullmatch(r"1[3-9][0-9]{9}", phone)
+        )):
+            raise InteractionError("请填写 11 位手机号")
+        result = {"verification": False, "filled": False}
+        if self.phone_filled:
+            return result
+        # An ordinary SMS login form also has a phone field. Require an
+        # explicit verification prompt in the same visible dialog or form.
+        find_field = """() => {
+            if (location.protocol !== 'https:' || !/(^|[.])douyin[.]com$/.test(location.hostname)) return null;
+            const matches = [...document.querySelectorAll('input')].filter(el => {
+                if (!['tel','text','number'].includes(el.type) || el.disabled || el.readOnly ||
+                    !el.checkVisibility({opacityProperty:true,visibilityProperty:true}) || !el.getClientRects().length) return false;
+                const label = [el.placeholder,el.getAttribute('aria-label'),el.autocomplete].join(' ');
+                if (!/手机号|手机号码|^ *tel$/.test(label) || /验证码|后四位|尾号/.test(label)) return false;
+                const box = el.closest('[role=dialog],dialog,[aria-modal=true],[class*=modal],[class*=dialog]') || el.closest('form');
+                const text = box?.innerText || '';
+                if (/验证码登录|密码登录|扫码登录/.test(text)) return false;
+                const rect = el.getBoundingClientRect();
+                if (!el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))) return false;
+                return /安全验证|身份验证|二次验证|验证身份|验证绑定手机号|扫码成功.{0,12}验证/.test(text)
+                    && !/注册账号|换绑手机号|找回密码|重置密码/.test(text);
+            });
+            return matches.length === 1 && !matches[0].value ? matches[0] : null;
+        }"""
+        targets = []
+        for frame in page.frames:
+            if not allowed_login_url(frame.url):
+                continue
+            host = urlsplit(frame.url).hostname or ""
+            if host != "douyin.com" and not host.endswith(".douyin.com"):
+                continue
+            if frame.parent_frame and not await (await frame.frame_element()).is_visible():
+                continue
+            if await frame.evaluate("() => Boolean((" + find_field + ")())"):
+                targets.append(frame)
+        self.check(token, page)
+        if len(targets) != 1:
+            return result
+        result["verification"] = True
+        if phone:
+            # Recheck and dispatch a single input event atomically. Never
+            # click, request SMS, submit the form or retain the number.
+            self.phone_filled = True
+            result["filled"] = await targets[0].evaluate("""phone => {
+                const input = (""" + find_field + """)();
+                if (!input) return false;
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, phone);
+                input.dispatchEvent(new Event('input', {bubbles:true}));
+                return input.value === phone;
+            }""", phone)
+        return result
+
     async def act(self, token, page, action):
         self.check(token, page)
         if not isinstance(action, dict):
             raise InteractionError("无效的登录操作")
         kind = action.get("type")
-        if kind == "pointer":
+        result = {}
+        if kind == "qr_verification":
+            result = await self._qr_verification(token, page, action)
+        elif kind == "pointer":
             if set(action) - {"type", "phase", "x", "y"} or action.get("phase") not in {"down", "move", "up"}:
                 raise InteractionError("无效的鼠标操作")
             viewport = page.viewport_size or {"width": 1600, "height": 1000}
@@ -125,6 +271,7 @@ class LoginInteraction:
                 await page.mouse.down(button="left")
             elif action["phase"] == "up":
                 await page.mouse.up(button="left")
+                result["editable"] = await self._editable(page)
         elif kind in {"text", "key"}:
             if not await page.evaluate("document.hasFocus()"):
                 raise InteractionError("请先点击登录窗口中的输入框")
@@ -132,6 +279,9 @@ class LoginInteraction:
                 text = action.get("text")
                 if set(action) - {"type", "text"} or not isinstance(text, str) or not 1 <= len(text) <= 1024 or "\x00" in text:
                     raise InteractionError("输入内容无效或过长")
+                if not await self._editable(page):
+                    raise InteractionError("请先点击登录页里的输入框")
+                self.check(token, page)
                 await page.keyboard.insert_text(text)
             else:
                 if set(action) - {"type", "key"} or action.get("key") not in SAFE_KEYS:
@@ -144,3 +294,4 @@ class LoginInteraction:
         else:
             raise InteractionError("不支持这个登录操作")
         self.check(token, page)
+        return result

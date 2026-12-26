@@ -19,10 +19,13 @@ _GUARD_MARKER = Path(__file__).resolve().parents[1] / 'logs/friend-guard-on.flag
 def guard_enabled():
     """Use the same explicit opt-in for cron, personal and Web senders.
 
-    A process-local explicit environment setting retains its old precedence.
+    Unified dispatch always requires proof. Legacy mode honors its environment.
     Without one, resolve the already-approved marker relative to application
     source, not the caller's cwd. No shared environment is changed.
     """
+    # Web single-target retries run in-process, outside the cron shell.
+    if os.getenv("SPARKFLOW_UNIFIED_SCHEDULE") == "1":
+        return True
     raw = str(os.getenv("SPARKFLOW_FRIEND_GUARD") or "").strip().lower()
     if raw:
         return raw in _GUARD_ON
@@ -188,6 +191,20 @@ const matches = (identity,expected) => {
   }
   return matched;
 };
+const rowMatchesExpected = (r, cfg, isSaas) => {
+  try {
+    const identity = read(r);
+    if (!hasOpaqueAlias(cfg.expected)) return matches(identity, cfg.expected);
+    if (isSaas) {
+      const conv = saasFriendConversation(r);
+      if (!conv) return false;
+      const p = proveSaasAlias(conv, cfg.expected);
+      return !!(p && matchesSaasAlias(identity, conv, p));
+    }
+    const p = proveLegacyAlias(identity, cfg.expected);
+    return !!(p && matches(identity, p));
+  } catch (e) { return false; }
+};
 // The live page exposed the current conversation through a context provider
 // 6 (header) and 9 (input) hops above the DOM node. Match on the value shape
 // rather than a React internal tag so an upgrade cannot silently block every
@@ -269,6 +286,16 @@ const saasMatches = (identity, conversation, cfg) => {
   const proof=proveSaasAlias(conversation,cfg.expected);
   return Boolean(proof && proof.peer===cfg.imPeer && matchesSaasAlias(identity,conversation,proof));
 };
+// On legacy pages the saved user_detail alias is not the numeric IM peer.
+// Derive the peer only from a unique row carrying the exact saved secUid and
+// a stable conversation identifier; re-prove the mapping on every final check.
+const proveLegacyAlias = (identity, expected) => {
+  if(!hasOpaqueAlias(expected) || !consistent(identity) ||
+      identity.sec[0]!==expected.sec || !/^[1-9]\d{0,24}$/.test(identity.peer[0] || '') ||
+      (!identity.conversation[0] && !identity.thread[0]))return null;
+  if(identity.thread[0] && identity.thread[0].split(':').slice(2).filter(id=>id===identity.peer[0]).length!==1)return null;
+  return {peer:identity.peer[0],sec:expected.sec};
+};
 const legacyRows = () => Array.from(document.querySelectorAll('#sub-app li.semi-list-item')).filter(visible);
 const uiMode = () => {
   const s = saasRows().length, l = legacyRows().length;
@@ -307,10 +334,14 @@ const saasCheck = cfg => {
   const mode = uiMode();
   if (mode !== 'saas') return {ok:false, reason: mode === 'mixed' ? 'friend_ui_ambiguous' : 'friend_ui_unavailable'};
   const rows = saasRows();
-  const named = rows.filter(row => sameName(saasNameOf(row), cfg.name));
-  if (named.length !== 1) return {ok:false, reason:'friend_identity_ambiguous'};
   const active = rows.filter(row => row.classList.contains('conversationConversationItemcurConversation'));
-  if (active.length !== 1 || active[0] !== named[0]) return {ok:false, reason:'friend_chat_not_active'};
+  if(cfg.byIdentity){
+    if(active.length !== 1 || !rowMatchesExpected(active[0], cfg, true)) return {ok:false, reason:'friend_identity_ambiguous'};
+  } else {
+    const named = rows.filter(row => sameName(saasNameOf(row), cfg.name));
+    if (named.length !== 1) return {ok:false, reason:'friend_identity_ambiguous'};
+    if (active.length !== 1 || active[0] !== named[0]) return {ok:false, reason:'friend_chat_not_active'};
+  }
   const rowConversation=saasFriendConversation(active[0]);
   if(!rowConversation)return {ok:false, reason:'friend_conversation_type_mismatch'};
   const rowState = committedFiber(active[0]);
@@ -321,7 +352,7 @@ const saasCheck = cfg => {
   const headers = Array.from(document.querySelectorAll(SAAS_HEADER_SEL)).filter(visible);
   if (headers.length !== 1) return {ok:false, reason:'friend_header_ambiguous'};
   const titles = Array.from(headers[0].querySelectorAll(SAAS_TITLE_SEL)).filter(visible);
-  if (titles.length !== 1 || !sameName(titles[0].textContent, cfg.name))
+  if (titles.length !== 1 || (!cfg.byIdentity && !sameName(titles[0].textContent, cfg.name)))
     return {ok:false, reason:'friend_header_name_mismatch'};
   const inputs = Array.from(document.querySelectorAll(SAAS_INPUT_SEL)).filter(visible);
   if (inputs.length !== 1) return {ok:false, reason:'friend_input_ambiguous'};
@@ -372,18 +403,24 @@ const check = cfg => {
   // indexed while arming, even if root.current cycles back to the same object.
   currentRootIndexes = new WeakMap();
   const mode = uiMode();
-  if (mode === 'saas') return saasCheck(cfg);
+  if (mode === 'saas') return cfg.aliasMode==='legacy' ? {ok:false,reason:'friend_ui_unavailable'} : saasCheck(cfg);
   if (mode === 'mixed') return {ok:false, reason:'friend_ui_ambiguous'};
-  if (cfg.imPeer) return {ok:false, reason:'friend_ui_unavailable'};
+  if (cfg.imPeer && cfg.aliasMode!=='legacy') return {ok:false, reason:'friend_ui_unavailable'};
+  const expected=cfg.imPeer ? {peer:cfg.imPeer,sec:cfg.expected.sec} : cfg.expected;
   const rows=Array.from(document.querySelectorAll('#sub-app li.semi-list-item')).filter(visible);
-  const named=rows.filter(row=>nameOf(row)===cfg.name);
-  if(named.length!==1)return {ok:false,reason:'friend_identity_ambiguous'};
   const active=rows.filter(row=>Array.from(row.classList).some(k=>k.startsWith('active-')));
-  if(active.length!==1 || active[0]!==named[0])return {ok:false,reason:'friend_chat_not_active'};
+  if(cfg.byIdentity){
+    if(active.length!==1 || !rowMatchesExpected(active[0],cfg,false))return {ok:false,reason:'friend_identity_ambiguous'};
+  } else {
+    const named=rows.filter(row=>nameOf(row)===cfg.name);
+    if(named.length!==1)return {ok:false,reason:'friend_identity_ambiguous'};
+    if(active.length!==1 || active[0]!==named[0])return {ok:false,reason:'friend_chat_not_active'};
+  }
   const rowState=committedFiber(active[0]);
   if(rowState.rootKnown && !rowState.committed)return {ok:false,reason:'friend_row_uncommitted'};
   const rowIdentity=read(active[0]);
-  if(!matches(rowIdentity,cfg.expected))return {ok:false,reason:'friend_active_identity_mismatch'};
+  const alias=cfg.imPeer ? proveLegacyAlias(rowIdentity,cfg.expected) : null;
+  if(cfg.imPeer ? alias?.peer!==cfg.imPeer : !matches(rowIdentity,expected))return {ok:false,reason:'friend_active_identity_mismatch'};
   if(!sameConversation(rowIdentity,cfg))return {ok:false,reason:'friend_conversation_changed'};
   const headers=Array.from(document.querySelectorAll('#sub-app div[class*="box-header-"]')).filter(n=>visible(n)
     && Array.from(n.classList).some(c=>c.startsWith('box-header-')&&!c.startsWith('box-header-tail-'))
@@ -408,21 +445,21 @@ const check = cfg => {
     named_title=title.textContent.trim()===cfg.name
       || Array.from(title.querySelectorAll('span,div,h1,h2,h3')).some(n=>n.textContent.trim()===cfg.name);
   }
-  if(!named_title)return {ok:false,reason:'friend_header_name_mismatch'};
+  if(!cfg.byIdentity && !named_title)return {ok:false,reason:'friend_header_name_mismatch'};
   const inputs=Array.from(document.querySelectorAll('#sub-app [contenteditable="true"]')).filter(visible);
   if(inputs.length!==1)return {ok:false,reason:'friend_input_ambiguous'};
   const inputIdentity=read(inputs[0],0), headerIdentity=read(headers[0],0);
   for(const identity of [inputIdentity,headerIdentity]){
     if(!consistent(identity))return {ok:false,reason:'friend_open_identity_conflict'};
     for(const kind of ['peer','sec']){
-      if(identity[kind].length && cfg.expected[kind] && identity[kind][0]!==cfg.expected[kind])return {ok:false,reason:'friend_open_identity_mismatch'};
+      if(identity[kind].length && expected[kind] && identity[kind][0]!==expected[kind])return {ok:false,reason:'friend_open_identity_mismatch'};
     }
     if((identity.conversation.length && cfg.conversation && identity.conversation[0]!==cfg.conversation)
        || (identity.thread.length && cfg.thread && identity.thread[0]!==cfg.thread))return {ok:false,reason:'friend_open_conversation_mismatch'};
   }
   // The observed current pane is mandatory. Input-local attributes/props may
   // contradict it, but must never replace it when the pane is unreadable.
-  const pane=scopedPaneIdentity(inputs[0],headers[0],cfg);
+  const pane=scopedPaneIdentity(inputs[0],headers[0],{...cfg,expected});
   if(!pane.ok)return {ok:false,reason:pane.reason || 'friend_open_identity_unavailable'};
   return {ok:true,reason:'',input:inputs[0]};
 };
@@ -435,8 +472,13 @@ if(isSaasRow){
   if(mode!=='saas')return {ok:false,reason:mode==='mixed'?'friend_ui_ambiguous':'friend_ui_unavailable'};
   const srows=saasRows();
   if(!visible(row) || !srows.includes(row))return {ok:false,reason:'friend_row_unavailable'};
-  if(srows.filter(r=>sameName(saasNameOf(r),cfg.name)).length!==1)return {ok:false,reason:'friend_identity_ambiguous'};
-  if(!sameName(saasNameOf(row),cfg.name))return {ok:false,reason:'friend_row_name_mismatch'};
+  if(cfg.byIdentity){
+    const matchedRows=srows.filter(r=>rowMatchesExpected(r,cfg,true));
+    if(matchedRows.length!==1 || matchedRows[0]!==row)return {ok:false,reason:'friend_identity_ambiguous'};
+  } else {
+    if(srows.filter(r=>sameName(saasNameOf(r),cfg.name)).length!==1)return {ok:false,reason:'friend_identity_ambiguous'};
+    if(!sameName(saasNameOf(row),cfg.name))return {ok:false,reason:'friend_row_name_mismatch'};
+  }
   const rowConversation=saasFriendConversation(row);
   if(!rowConversation)return {ok:false,reason:'friend_conversation_type_mismatch'};
   const identity=read(row);
@@ -454,14 +496,22 @@ if(isSaasRow){
 }
 const rows=Array.from(document.querySelectorAll('#sub-app li.semi-list-item')).filter(visible);
 if(!visible(row) || !rows.includes(row))return {ok:false,reason:'friend_row_unavailable'};
+if(cfg.byIdentity){
+const matchedRows=rows.filter(r=>rowMatchesExpected(r,cfg,false));
+if(matchedRows.length!==1 || matchedRows[0]!==row)return {ok:false,reason:'friend_identity_ambiguous'};
+} else {
 if(rows.filter(r=>nameOf(r)===cfg.name).length!==1)return {ok:false,reason:'friend_identity_ambiguous'};
 if(nameOf(row)!==cfg.name)return {ok:false,reason:'friend_row_name_mismatch'};
+}
 const identity=read(row);
-if(!matches(identity,cfg.expected))return {ok:false,reason:'friend_row_identity_mismatch'};
+const alias=hasOpaqueAlias(cfg.expected);
+ const expected=alias ? proveLegacyAlias(identity,cfg.expected) : cfg.expected;
+ if(!expected || !matches(identity,expected))return {ok:false,reason:'friend_row_identity_mismatch'};
 const span=row.querySelector('span[class*="item-header-name-"]');
 if(!span)return {ok:false,reason:'friend_name_node_unavailable'};
 span.click();
-return {ok:true,reason:'',conversation:identity.conversation[0] || '',thread:identity.thread[0] || ''};
+return {ok:true,reason:'',conversation:identity.conversation[0] || '',thread:identity.thread[0] || '',
+   imPeer:alias ? expected.peer : '',aliasMode:alias ? 'legacy' : ''};
 }"""
 
 _VERIFY = "cfg=>{" + _COMMON + r"""
@@ -531,7 +581,11 @@ async def _select_friend(page, row, account, target):
     _SELECTIONS.pop(page, None)
     if not expected:
         return False, 'friend_binding_unavailable'
-    cfg = {'name': str(target).strip(), 'expected': expected}
+    raw_t = str(target or '')
+    needs_identity = (not streak_state.normalize_target_name(raw_t)) or any(
+        0xE000 <= ord(c) <= 0xF8FF or ord(c) >= 0xF0000 for c in raw_t
+    )
+    cfg = {'name': raw_t.strip(), 'expected': expected, 'byIdentity': bool(needs_identity)}
     result = await row.evaluate(_SELECT, cfg)
     if not isinstance(result, dict) or result.get('ok') is not True:
         reason = result.get('reason') if isinstance(result, dict) else None
@@ -540,6 +594,7 @@ async def _select_friend(page, row, account, target):
     cfg['thread'] = str(result.get('thread') or '')
     if result.get('imPeer'):
         cfg['imPeer'] = str(result['imPeer'])
+        cfg['aliasMode'] = str(result.get('aliasMode') or 'saas')
     _SELECTIONS[page] = cfg
     return True, ''
 
@@ -559,6 +614,32 @@ async def verify_friend(page, account, target, *, arm=False, wait=False):
     if not isinstance(result, dict):
         return False, 'friend_verification_unavailable'
     return result.get('ok') is True, str(result.get('reason') or '')
+
+
+async def click_interactive_emoji(page, account, target, label):
+    """Click one exact visible native emoji item in the selected bound SaaS chat.
+
+    True records the DOM click, not delivery. No Enter guard is armed or consumed.
+    """
+    from core.interactive_emoji import CLICK_EXACT_ITEM_JS
+
+    if not isinstance(label, str) or not label:
+        return False
+    try:
+        expected = _expected(account, target)
+        cfg = _SELECTIONS.get(page)
+        if not expected or not cfg or cfg['name'] != str(target).strip() or cfg['expected'] != expected:
+            return False
+        # This send path has no legacy fallback. Re-prove the active SaaS pane
+        # and use its very same editor in the synchronous native-item click.
+        script = "({cfg, label})=>{" + _COMMON + r"""
+        const result = saasCheck(cfg);
+        if (result.ok !== true) return false;
+        const input = result.input;
+        """ + CLICK_EXACT_ITEM_JS + "\n}"
+        return await page.evaluate(script, {'cfg': cfg, 'label': label}) is True
+    except Exception:
+        return False
 
 
 async def dispatch_was_allowed(page):

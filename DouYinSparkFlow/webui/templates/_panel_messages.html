@@ -1,0 +1,36 @@
+<section class="card settings-section" id="messages">
+      <div class="card-head">
+        <div>
+          <h2><i data-lucide="message-circle-heart"></i>消息与节奏</h2>
+          <p>个人发送内容留空时，使用这里的全局模板。</p>
+        </div>
+      </div>
+      <details class="settings-message-rules">
+        <summary>查看模板规则</summary>
+        <p>个人内容留空时，沿用全局固定模板、消息变体、节日模板及 <code>[API]</code> 等规则；修改全局内容会影响这些继承模板的个人计划。</p>
+        <p>已保存个人内容时，只使用个人内容，不与全局模板混用；个人内容里的 <code>[API]</code> 等标记按普通文字发送。</p>
+      </details>
+      <form method="post" action="/config" class="form-stack settings-message-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="settings-message-group" role="group" aria-labelledby="settings-message-content">
+          <h3 id="settings-message-content">发送内容</h3>
+          <label class="field"><span>固定消息模板</span><input type="text" name="messageTemplate" value="{{ runtime_config.messageTemplate }}"></label>
+          <label class="field"><span>消息变体 <small>选填</small></span><textarea name="messageVariants" rows="3">{{ runtime_config.sendStrategy.messageVariants|join('\n') }}</textarea><small>每行一条；填写后优先从变体中随机选一条。</small></label>
+        </div>
+        <div class="settings-message-group" role="group" aria-labelledby="settings-message-pace">
+          <h3 id="settings-message-pace">发送节奏</h3>
+          <div class="settings-intervals">
+            <label class="field"><span>最短间隔（秒）</span><input type="number" name="messageIntervalSecondsMin" min="0" value="{{ runtime_config.sendStrategy.messageIntervalSecondsMin }}"></label>
+            <label class="field"><span>最长间隔（秒）</span><input type="number" name="messageIntervalSecondsMax" min="0" value="{{ runtime_config.sendStrategy.messageIntervalSecondsMax }}"></label>
+          </div>
+          <label class="field">
+            <span>发送顺序</span>
+            <select name="shuffleTargets">
+              <option value="on" {% if runtime_config.sendStrategy.shuffleTargets %}selected{% endif %}>随机打乱</option>
+              <option value="" {% if not runtime_config.sendStrategy.shuffleTargets %}selected{% endif %}>按配置顺序</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-actions"><button class="button button-primary" type="submit"><i data-lucide="check"></i><span>保存消息设置</span></button></div>
+      </form>
+    </section>

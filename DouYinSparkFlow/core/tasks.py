@@ -10,6 +10,7 @@ import re
 import unicodedata
 import time
 from core import send_diagnostics
+from core import session_check
 from core import action_report_gate
 import uuid
 from contextlib import contextmanager
@@ -17,6 +18,7 @@ from functools import wraps
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from filelock import FileLock, Timeout as FileLockTimeout
@@ -35,14 +37,16 @@ from core.browser import (
     select_douyin_network_mode,
 )
 from core.browser_resources import BrowserResourceUnavailable, ensure_browser_resources
+from core.browser_capacity import BrowserCapacityUnavailable
 from core.im_receipt import parse_send_response
+from core.im_request import parse_send_request, request_bytes
 from core.msg_builder import build_message, build_message_candidates, using_message_config, current_message_config
 from core import personal_streak, send_pause
 from core.identity import same_login_snapshot
 from core.protocol_dispatch import run_protocol_tasks
 from core.profile_cookies import prepare_profile_cookies, publish_profile_cookies
 from core import friend_identity, friend_chat_guard, notifications, streak_state, im_ui, saas_group_guard
-from core import saas_editor
+from core import identity_security, interactive_emoji, saas_editor, send_attempt_telemetry, send_run_telemetry
 from core.send_state import parse_sent_at, target_is_strong_confirmed_today
 from utils.config import (
     get_config,
@@ -73,6 +77,21 @@ _BLOCKED_BROWSER_LOCKS = {}
 # referenced and keeps its account blocked; never close a Task's raw coroutine.
 from contextvars import ContextVar
 _BROWSER_OPERATION_OWNER = ContextVar('browser_operation_owner', default=None)
+_PERSONAL_BATCH_PROGRESS = ContextVar('personal_batch_progress', default=None)
+
+
+def _note_personal_batch(*, blocked=False, attempted=False):
+    progress = _PERSONAL_BATCH_PROGRESS.get()
+    if progress is not None:
+        progress['blocked'] |= blocked
+        progress['attempted'] |= attempted
+
+
+def _personal_batch_status():
+    progress = _PERSONAL_BATCH_PROGRESS.get()
+    if progress is not None and progress['blocked']:
+        return 'personal_batch_partial' if progress['attempted'] else 'deferred_personal_pre_send'
+    return None
 _PENDING_BROWSER_TASKS = set()
 _CURRENT_BROWSER_OPERATION_OWNER = object()
 
@@ -191,10 +210,10 @@ def _bounded_browser_stage(stage, *, cancel_grace_seconds=.1):
     return decorate
 
 
-async def _bounded_target_scan(generator, timeout_seconds):
+async def _bounded_target_scan(generator, timeout_seconds, *, stop=None):
     # A fresh deadline for each __anext__: time spent delivering a yielded
     # target is explicitly outside the scan-next budget.
-    while True:
+    while stop is None or not stop():
         try:
             target = await _run_browser_stage(
                 "scan_next_target", generator.__anext__(), timeout_seconds=timeout_seconds)
@@ -313,7 +332,7 @@ def _record_browser_stage_failure(user, exc, targets):
 
 
 def _automatic_refusal_retry_eligible(user, target, now, schedule_timezone=None):
-    """Cooled 8610 retries run only in the configured final fallback job.
+    """Cooled 8101 retries run only in the configured final fallback job.
 
     Explicit operator retries retain their separate allow_retry authorization.
     Protocol browser fallback is not the end-of-day fallback signal.
@@ -329,7 +348,7 @@ def _sender_scope_timezone(user):
     scope = user.get("_personal_scope")
     if not isinstance(scope, dict):
         return True, None
-    if scope.get("legacy_global_schedule"):
+    if scope.get('legacy_global_schedule') or scope.get('admin_global_schedule'):
         return personal_streak.authorized(user), None
     schedule_timezone = personal_streak.authorized_schedule_timezone(user)
     return schedule_timezone is not None, schedule_timezone
@@ -349,7 +368,14 @@ def _is_global_recovery_context():
 
 
 def _browser_prelaunch_targets(user, targets, allow_retry, *, scope_user=None):
-    from core import refusal_retry
+    from core import refusal_retry, unified_schedule
+    source = user if scope_user is None else scope_user
+    risk_paused = streak_state.platform_risk_active(user) or streak_state.refusal_8101_active(user)
+    if risk_paused and not (allow_retry or streak_state.manual_risk_retry_active()):
+        return []
+    if source.get(unified_schedule.TICKET):
+        eligible = [target for target in targets if unified_schedule.permitted(source, target)]
+        return unified_schedule.admit_launch(source, eligible)
     now = datetime.now(_schedule_timezone())
     # The fresh ledger row does not carry the original authorization scope.
     scope_ok, schedule_timezone = _sender_scope_timezone(
@@ -357,9 +383,13 @@ def _browser_prelaunch_targets(user, targets, allow_retry, *, scope_user=None):
     )
     if not scope_ok:
         return []
+    bulk = _manual_bulk_mode()
+    if bulk:
+        if not _browser_login_generation_current(source):
+            return []
+        return [target for target in targets if manual_send_bucket(user, target, now) == bulk]
     from core import recovery_queue, automatic_recovery
-    if recovery_queue.enabled():
-        source = user if scope_user is None else scope_user
+    if recovery_queue.enabled() and not unified_schedule.enabled():
         ticket = source.get(automatic_recovery.TICKET) or {}
         if not recovery_queue.allowed_now(now, day=ticket.get('day')):
             return []
@@ -792,7 +822,8 @@ async def _detect_send_failure_indicator(page):
 
 
 
-async def start_im_send_observer(page, account_name, target_name):
+async def start_im_send_observer(page, account_name, target_name, *, require_enabled=False,
+                                 projection_key=None, dispatch_window=None):
     """Observe creator IM service calls for one browser send attempt."""
     from core.send_diagnostics import attach_passive_send_diagnostics
     diagnostics = attach_passive_send_diagnostics(page)
@@ -801,6 +832,7 @@ async def start_im_send_observer(page, account_name, target_name):
         "send_request_seen": False,
         "send_response_seen": False,
         "send_receipt": {},
+        "send_request_projection": {},
         "mark_read_calls": [],
         "identity_security_token_calls": [],
         "events": [],
@@ -825,16 +857,31 @@ async def start_im_send_observer(page, account_name, target_name):
         logger.info("Passive send diagnostics for %s/%s: %s", account_name, target_name,
                     json.dumps(state["passive_diagnostics"], ensure_ascii=True, sort_keys=True))
 
+    async def detach_session():
+        if session is not None:
+            try:
+                await session.detach()
+            except Exception:
+                pass
+
     try:
         session = await page.context.new_cdp_session(page)
+        # No request-body retention hint here: CDP requestWillBeSent already
+        # supplies postDataEntries when binary body capture is available, while
+        # old/fake sessions implement the parameterless command only.
         await session.send("Network.enable")
         state["enabled"] = True
     except asyncio.CancelledError:
         finish_diagnostics()
+        await detach_session()
         raise
     except Exception as exc:
         state["error"] = f"cdp_unavailable: {exc}"
         logger.warning("IM observer unavailable for %s/%s: %s", account_name, target_name, exc)
+        await detach_session()
+        if require_enabled:
+            finish_diagnostics()
+            raise interactive_emoji.EmojiUnavailable() from exc
 
         async def disabled_summary(extra_wait_seconds=0):
             try:
@@ -851,7 +898,12 @@ async def start_im_send_observer(page, account_name, target_name):
 
     def _call_kind(url):
         value = str(url or "")
-        if "/v1/message/send" in value:
+        try:
+            endpoint = urlsplit(value)
+        except ValueError:
+            return ""
+        if (endpoint.scheme == "https" and endpoint.netloc.lower() in {"imapi.douyin.com", "imapi.douyin.com:443"}
+                and endpoint.path in {"/v1/message/send", "/v1/message/send/"}):
             return "message_send"
         if "mark_read" in value:
             return "mark_read"
@@ -896,20 +948,6 @@ async def start_im_send_observer(page, account_name, target_name):
         except Exception:
             return None
 
-    def _extract_error_text(data, body_text):
-        if isinstance(data, dict):
-            for key in ("status_msg", "message", "msg", "err_msg", "error", "reason"):
-                value = data.get(key)
-                if value:
-                    return _trim(value, 300)
-            nested = data.get("data")
-            if isinstance(nested, dict):
-                for key in ("status_msg", "message", "msg", "err_msg", "error", "reason"):
-                    value = nested.get(key)
-                    if value:
-                        return _trim(value, 300)
-        return _trim(body_text, 300)
-
     def _receipt_body_meta(data, body_text):
         meta = {"bodyLen": len(body_text or "")}
         if body_text:
@@ -946,33 +984,69 @@ async def start_im_send_observer(page, account_name, target_name):
         if len(state["events"]) > 50:
             del state["events"][:-50]
 
+    send_ids = set()
+
     def on_request(params):
         request = params.get("request") or {}
         url = request.get("url") or ""
         kind = _call_kind(url)
+        if kind == "message_send" and dispatch_window is not None and not dispatch_window.is_set():
+            return
+        if params.get("requestId") in send_ids:
+            state["ambiguous_send"] = True
+            return
         if not kind:
             return
         request_id = params.get("requestId")
+        if not request_id or finalized:
+            return
         post_data = request.get("postData") or ""
         method = request.get("method") or ""
         is_send_post = kind == "message_send" and method.upper() == "POST"
-        pending[request_id] = {"url": url, "kind": kind, "request": request, "is_send_post": is_send_post}
-        _record({"kind": "request", "call": kind, "url": _safe_url(url), "method": method, "postLen": len(post_data)})
+        pending[request_id] = {"url": _safe_url(url), "kind": kind, "is_send_post": is_send_post}
+        event = {"kind": "request", "call": kind, "url": _safe_url(url), "method": method,
+                 "postLen": len(post_data)}
         if is_send_post:
+            send_ids.add(request_id)
+            raw_request, request_source = request_bytes(request)
+            projection = parse_send_request(raw_request, projection_key) if raw_request else None
+            state["send_request_projection"] = projection or {
+                "schema": 1,
+                "known": False,
+                "source": request_source,
+                "requestBytes": len(raw_request),
+            }
+            if projection is not None:
+                state["send_request_projection"]["source"] = request_source
+            event["requestSchemaKnown"] = projection is not None
+            event["requestSource"] = request_source
             state["send_request_seen"] = True
+            logger.info(
+                "IM request projection v1 %s",
+                json.dumps(state["send_request_projection"], ensure_ascii=True, sort_keys=True,
+                           separators=(",", ":")),
+            )
             logger.info("IM observer saw message send request for %s/%s url=%s postLen=%s", account_name, target_name, _trim(_safe_url(url), 160), len(post_data))
+        _record(event)
         observer_activity.set()
 
     def on_response(params):
         request_id = params.get("requestId")
         item = pending.get(request_id)
-        if not item:
+        if not item or finalized:
             return
         response = params.get("response") or {}
-        item["response"] = response
+        if item.get("is_send_post") and response.get("url") and _call_kind(response["url"]) != "message_send":
+            state["ambiguous_send"] = True
+            return
         kind = item.get("kind")
         headers = response.get("headers") or {}
         status = response.get("status")
+        # Keep only values used by the bounded receipt projection. Raw CDP
+        # response/header objects may contain identifiers and never need to be
+        # retained after this callback.
+        item["status"] = status
+        item["logid"] = _header_value(headers, "x-tt-logid") or _header_value(headers, "x-tt-trace-log") or _header_value(headers, "x-tt-trace-id")
         logid = _header_value(headers, "x-tt-logid") or _header_value(headers, "x-tt-trace-log") or _header_value(headers, "x-tt-trace-id")
         event = {"kind": "response", "call": kind, "url": _safe_url(item.get("url")), "status": status}
         if logid:
@@ -988,10 +1062,8 @@ async def start_im_send_observer(page, account_name, target_name):
         item = pending.get(request_id) or {}
         kind = item.get("kind") or ""
         url = item.get("url") or ""
-        response = item.get("response") or {}
-        status = response.get("status")
-        headers = response.get("headers") or {}
-        logid = _header_value(headers, "x-tt-logid") or _header_value(headers, "x-tt-trace-log") or _header_value(headers, "x-tt-trace-id")
+        status = item.get("status")
+        logid = item.get("logid") or ""
         try:
             body = await session.send("Network.getResponseBody", {"requestId": request_id})
             body_text = _decode_body(body)
@@ -1007,7 +1079,11 @@ async def start_im_send_observer(page, account_name, target_name):
                 )
             )
             receipt = {"call": kind, "httpStatus": status, "ok": receipt_ok, "jsonParsed": isinstance(data, dict), "logid": _trim(logid, 120), "url": _safe_url(url)}
-            receipt.update(_receipt_body_meta(data, body_text))
+            # Persist metadata for ancillary read calls only. A message_send body
+            # may contain IDs or message-related fields; its strict projection
+            # below is the complete persisted representation.
+            if not item.get("is_send_post"):
+                receipt.update(_receipt_body_meta(data, body_text))
             if json_ok is not None:
                 receipt["jsonOk"] = bool(json_ok)
             if item.get("is_send_post"):
@@ -1022,9 +1098,27 @@ async def start_im_send_observer(page, account_name, target_name):
                         receipt["protoStatusCode"] = proto["statusCode"]
                         receipt["protoSendStatus"] = proto["sendStatus"]
                         receipt["protoCheckCode"] = proto["checkCode"]
+                        # Strict protobuf IDs leave only bounded fingerprints;
+                        # raw IDs never enter persisted receipts or logs.
+                        if proto.get("serverMessageFingerprint"):
+                            receipt["serverMessageFingerprint"] = proto["serverMessageFingerprint"]
+                        if proto.get("clientMessageFingerprint"):
+                            receipt["clientMessageFingerprint"] = proto["clientMessageFingerprint"]
+                        receipt["clientMessageIdShape"] = proto["clientMessageIdShape"]
                         receipt["protoRefusalUnderstood"] = proto["refusalUnderstood"]
                         if proto["checkCodes"]:
                             receipt["protoCheckCodes"] = dict(proto["checkCodes"])
+                        receipt["protoCheckHintPresent"] = bool(proto["checkHintPresent"])
+                        if proto["checkHints"]:
+                            receipt["protoCheckHints"] = list(proto["checkHints"])
+                        if proto["checkMessageType"] is not None:
+                            receipt["protoCheckMessageType"] = proto["checkMessageType"]
+                        if proto["checkMessageShape"]:
+                            receipt["protoCheckMessageShape"] = list(proto["checkMessageShape"])
+                        if proto["checkDecision"]:
+                            receipt["protoCheckDecision"] = dict(proto["checkDecision"])
+                        receipt["protoCheckExtra"] = dict(proto["checkExtra"])
+                        receipt["protoCheckTemplate"] = dict(proto["checkTemplate"])
                         receipt["ok"] = bool(http_ok and proto["ok"])
                 # A refusal code is the server's answer even when the envelope
                 # is not JSON, so it has to reach the sender as a refusal
@@ -1036,16 +1130,17 @@ async def start_im_send_observer(page, account_name, target_name):
                     if receipt.get("protoParsed"):
                         receipt["protoOk"] = False
             if not receipt["ok"]:
-                reason_text = _extract_error_text(data, body_text)
+                # Keep only the parsed business code, not the body or message
+                # text: this reason is persisted and appears in downloadable logs.
                 rejection = _receipt_rejection(receipt)
-                if rejection:
-                    code_text = f'{rejection["key"]}={rejection["value"]}'
-                    reason_text = (
-                        f"{code_text}; {reason_text}" if reason_text else code_text
-                    )
-                receipt["reason"] = _trim(reason_text, 300)
+                receipt["reason"] = (
+                    f'{rejection["key"]}={rejection["value"]}'
+                    if rejection else 'send_receipt_not_accepted'
+                )
             if item.get("is_send_post") and not finalized:
                 state["send_receipt"] = receipt
+                if streak_state.platform_refusal(receipt):
+                    state["platform_refusal"] = receipt
                 _record({"kind": "body", "call": kind, "status": status, "ok": receipt["ok"], "jsonParsed": receipt["jsonParsed"], "protoParsed": bool(receipt.get("protoParsed")), "protoOk": receipt.get("protoOk"), "bodyBase64": receipt.get("bodyBase64"), "logid": receipt.get("logid", ""), "reason": receipt.get("reason", "")})
             elif kind == "mark_read" and not finalized:
                 state["mark_read_calls"].append(receipt)
@@ -1070,7 +1165,11 @@ async def start_im_send_observer(page, account_name, target_name):
 
     def on_loading_finished(params):
         request_id = params.get("requestId")
-        if request_id in pending and not finalized:
+        item = pending.get(request_id)
+        if item is not None and not item.get("bodyFetchStarted") and not finalized:
+            # Atomically claim this CDP request before scheduling the coroutine;
+            # duplicate loadingFinished callbacks must never start two readers.
+            item["bodyFetchStarted"] = True
             task = _track_browser_operation(
                 asyncio.create_task(fetch_body(request_id)), owner=observer_owner
             )
@@ -1095,18 +1194,13 @@ async def start_im_send_observer(page, account_name, target_name):
                 receipt = state["send_receipt"]
                 # A parsed response body is a definitive server receipt. Without
                 # one, retain the caller's existing budget for late CDP events.
-                if (state["send_response_seen"] and receipt
-                        and not receipt.get("pendingBody")):
+                if state.get("platform_refusal") or (state["send_response_seen"] and receipt
+                        and not receipt.get("pendingBody") and not send_ids.intersection(pending)):
                     break
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
                     break
                 observer_activity.clear()
-                # Do not lose an event that landed before the wait was armed.
-                receipt = state["send_receipt"]
-                if ((state["send_response_seen"] and receipt
-                     and not receipt.get("pendingBody")) or observer_activity.is_set()):
-                    continue
                 try:
                     await asyncio.wait_for(observer_activity.wait(), timeout=remaining)
                 except asyncio.TimeoutError:
@@ -1137,13 +1231,13 @@ async def start_im_send_observer(page, account_name, target_name):
                 except Exception:
                     pass
             finish_diagnostics()
+            if len(send_ids) > 1 or state.get("ambiguous_send"):
+                state["ambiguous_send"] = True
+                state["send_receipt"] = {"ok": False, "reason": "ambiguous_send_requests"}
+            if state.get("platform_refusal"):
+                state["send_receipt"] = state.pop("platform_refusal")
             finalized_summary = deepcopy(state)
-            try:
-                await session.detach()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                pass
+            await detach_session()
         return deepcopy(finalized_summary)
 
     return summary
@@ -1239,6 +1333,8 @@ async def snapshot_last_own_message(page, chat_input=None):
                 return null;
             }""",
         )
+    except BrowserStageTimeout:
+        raise
     except Exception as exc:
         logger.debug("Unable to snapshot last own message: %s", exc)
         return None
@@ -1514,12 +1610,18 @@ async def detect_message_already_sent(page, chat_input, message, before_snapshot
 
 
 def classify_browser_failure(stage, exc):
+    if isinstance(exc, session_check.SessionError):
+        return exc.category
     if getattr(exc, 'category', None) == 'browser_resource_unavailable':
         return 'browser_resource_unavailable'
     if isinstance(exc, BrowserDialogBlocked):
         return exc.category
     if isinstance(exc, BrowserStageTimeout):
         return exc.category
+    if isinstance(exc, identity_security.IdentitySecurityError):
+        return exc.category
+    if isinstance(exc, interactive_emoji.EmojiUnavailable):
+        return 'interactive_emoji_unavailable'
     if isinstance(exc, BrowserSendRejected):
         # The server answered with a refusal code: that is a decision about this
         # message, not a transport hiccup worth retrying within the day.
@@ -1589,11 +1691,14 @@ class GroupTargetSelectionError(FriendListUnavailableError):
 
 
 ACCOUNT_LEVEL_FAILURE_CATEGORIES = {
+    "account_identity_mismatch", "browser_page_unavailable",
     "group_identity_unavailable",
     "browser_resource_unavailable",
     "browser_dialog_blocked",
     "browser_stage_timeout",
     "browser_cleanup_blocked",
+    "identity_security_unavailable",
+    "identity_verification_required",
     "login_required",
     "friend_list_unavailable",
     "friend_list_timeout",
@@ -1608,8 +1713,10 @@ ACCOUNT_LEVEL_FAILURE_CATEGORIES = {
 
 
 TEMPORARY_ACCOUNT_FAILURE_CATEGORIES = {
+    "browser_page_unavailable",
     "browser_resource_unavailable",
     "browser_stage_timeout",
+    "identity_security_unavailable",
     "friend_list_unavailable",
     "friend_list_timeout",
     "friend_list_incomplete",
@@ -1636,11 +1743,19 @@ def _target_display_name(target):
     return str(target or "").strip()
 
 
+def _scan_key(value):
+    norm = _normalize_target_name(value)
+    if norm:
+        return norm
+    raw = str(value or '').replace('\r', ' ').replace('\n', ' ')
+    return ('raw:' + raw) if raw else ''
+
+
 def _build_normalized_target_map(targets):
     normalized_targets = {}
     for target in targets or []:
         display_name = _target_display_name(target)
-        normalized_name = _normalize_target_name(display_name)
+        normalized_name = _scan_key(display_name)
         if normalized_name:
             normalized_targets[normalized_name] = display_name
     return normalized_targets
@@ -1650,7 +1765,7 @@ def _normalized_target_order(targets):
     ordered = []
     seen = set()
     for target in targets or []:
-        normalized_name = _normalize_target_name(_target_display_name(target))
+        normalized_name = _scan_key(_target_display_name(target))
         if normalized_name and normalized_name not in seen:
             seen.add(normalized_name)
             ordered.append(normalized_name)
@@ -2521,7 +2636,7 @@ async def _extract_friend_record(element):
         display_name = snapshot["name"]
     else:
         display_name = await _extract_friend_display_name(element)
-    normalized_name = _normalize_target_name(display_name)
+    normalized_name = _scan_key(display_name)
     if not normalized_name:
         return None
     return {
@@ -2537,9 +2652,22 @@ async def _first_scrollable_friends_element(page, selectors):
     return await first_scrollable_element(page, selectors)
 
 
+def _friend_selection_failure_category(user, reason):
+    if reason in {'friend_binding_unavailable', 'friend_binding_incomplete'}:
+        return 'friend_binding_unavailable'
+    # These results are returned before selecting any conversation. A broken
+    # or mixed page, unreadable selection, or timeout is still account-wide.
+    if user.get('_unified_ticket') and reason in {
+        'friend_row_identity_mismatch', 'friend_row_name_mismatch',
+        'friend_identity_ambiguous', 'friend_conversation_type_mismatch',
+    }:
+        return 'friend_identity_mismatch'
+    return None
+
+
 async def _scan_delivery_targets(page, user, account_name, targets,
                                  friend_scan_config=None, **kwargs):
-    """Keep final-fallback first attempts ahead of 8610 retries across tabs.
+    """Keep final-fallback first attempts ahead of 8101 retries across tabs.
 
     Partition after shuffling, not before: both tiers retain their own random
     order, and a rejected group cannot jump ahead of a new friend merely because
@@ -2570,6 +2698,7 @@ async def scroll_and_select_user(
     index_targets=None,
     uid_collector=None,
     group_scan_errors=None,
+    failed_selection_targets=None,
 ):
     # Keep the legacy string configuration intact: plain strings are friends;
     # only the explicit ``群聊：`` prefix enters the group namespace.  Run that
@@ -2727,8 +2856,8 @@ async def scroll_and_select_user(
 
     def apply_target_rename(old_name, new_name):
         """Point this scan (and the caller's lists) at a followed rename."""
-        old_key = _normalize_target_name(old_name)
-        new_key = _normalize_target_name(new_name)
+        old_key = _scan_key(old_name)
+        new_key = _scan_key(new_name)
         if not old_key or not new_key or old_key == new_key:
             return
         lists = [targets]
@@ -2741,7 +2870,7 @@ async def scroll_and_select_user(
             lists.append(user_targets)
         for items in lists:
             for position, item in enumerate(items):
-                if isinstance(item, str) and _normalize_target_name(item) == old_key:
+                if isinstance(item, str) and _scan_key(item) == old_key:
                     items[position] = new_name
         for mapping, remaining in (
             (normalized_targets, remaining_targets),
@@ -2901,6 +3030,7 @@ async def scroll_and_select_user(
             max_scan_seconds=max_scan_seconds,
         )
         clicked_delivery_target = False
+        seen_rows_this_pass = set()
         next_target_key = next(
             (item for item in target_order if item in remaining_targets),
             None,
@@ -2931,6 +3061,7 @@ async def scroll_and_select_user(
             matched_target_name = normalized_targets.get(normalized_target_name)
             if matched_target_name and normalized_target_name in remaining_targets:
                 if normalized_target_name != next_target_key:
+                    seen_rows_this_pass.add(normalized_target_name)
                     continue
                 action_report_gate.begin_target()
                 if parse_chat_target(matched_target_name)[0] == "group":
@@ -2942,19 +3073,24 @@ async def scroll_and_select_user(
                 else:
                     selected, reason = await _run_browser_stage("select_friend_identity", friend_chat_guard.select_friend(
                         page, element, user, matched_target_name))
-                    if not selected and reason in {"friend_binding_unavailable", "friend_binding_incomplete"}:
-                        # A missing stored identity is a per-target gap, not a
-                        # page fault: record it, drop the target for this scan
-                        # and keep delivering the others.
+                    target_failure = _friend_selection_failure_category(user, reason) if not selected else None
+                    if target_failure:
+                        # The guard denied selection before clicking this row.
+                        # Record only this recipient; do not stop or replay its peers.
                         logger.warning(
                             "Account %s skipped target %s: %s", account_name, matched_target_name, reason)
                         _persist_browser_send_failure(
-                            user, matched_target_name, "", "friend_binding_unavailable", reason,
+                            user, matched_target_name, "", target_failure, reason,
                             datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                        if failed_selection_targets is not None:
+                            failed_selection_targets.add(matched_target_name)
                         remaining_targets.discard(normalized_target_name)
                         remaining_index_targets.discard(normalized_target_name)
                         next_target_key = next(
                             (item for item in target_order if item in remaining_targets), None)
+                        if next_target_key and next_target_key in seen_rows_this_pass:
+                            clicked_delivery_target = True  # restart for an earlier visible row
+                            break
                         continue
                     if not selected:
                         raise friend_chat_guard.FriendIdentityError('friend_identity_unavailable: ' + reason)
@@ -3144,6 +3280,13 @@ def _normalize_send_window(config):
     exact_time = str(raw.get("exactTime") or "")
     if re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", exact_time):
         normalized["exactTime"] = exact_time
+    spread_start = str(raw.get('spreadStart') or '')
+    if spread_start:
+        if (re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', spread_start)
+                and personal_streak._end_minutes(spread_start) < end_minutes):
+            normalized['spreadStart'] = spread_start
+        else:
+            normalized['enabled'] = False
     if normalized["startHour"] < 0 or normalized["startHour"] > 23:
         normalized["enabled"] = False
     if end_minutes < 1 or end_minutes > 24 * 60:
@@ -3380,6 +3523,69 @@ def _target_has_pre_enter_unknown_barrier_today(user, target_name, now):
     )
 
 
+def manual_send_bucket(account, target, now, manual_override=False):
+    """Classify a target for explicit bulk buttons, without affecting auto-retry."""
+    from core import unified_schedule
+    risk_manual = bool(manual_override or streak_state.manual_risk_retry_active())
+    risk_paused = streak_state.platform_risk_active(account, now) or streak_state.refusal_8101_active(account, now)
+    if risk_paused and not risk_manual:
+        return 'blocked'
+    if not account.get('enabled', True) or target not in (account.get('targets') or []):
+        return None
+    with streak_state.using_schedule_timezone(now.tzinfo):
+        if (_target_sent_today(account, target, now) or streak_state.is_send_confirmed(account, target, now)
+                or streak_state.attempt_in_progress(account, target, now)):
+            return None
+        if streak_state.is_sent_unverified(account, target, now) or _target_unconfirmed_today(account, target, now):
+            return 'review'
+        day = now.date()
+        outcome = unified_schedule._outcome(account, unified_schedule.target_key(account, target), target, day, now.tzinfo)
+        if outcome == 'accepted':
+            return None
+        if outcome == 'unknown':
+            return 'review'
+        health = streak_state.preflight_account(account, now)
+        if risk_manual:
+            from core import unified_ledger
+            login_cats = set(streak_state.LOGIN_FAILURE_CATEGORIES) | {
+                'identity_verification_required', 'account_identity_mismatch',
+                'browser_dialog_blocked', 'browser_cleanup_blocked',
+            }
+            storage_fault = (unified_schedule._storage(account) or {}).get('fault')
+            ledger_block = unified_ledger.account_block(
+                storage_fault, day=day, now=now, generation=account.get('login_generation'),
+            )
+            non_risk_block = (
+                bool(account.get('login_required') or account.get('needs_relogin') or account.get('browser_cleanup_blocked'))
+                or (account.get('account_failure') or {}).get('category') in login_cats
+                or ledger_block is not None
+            )
+            if non_risk_block:
+                return 'blocked'
+        else:
+            if ((not health.get('healthy') and health.get('category') != 'network_unavailable')
+                    or unified_schedule._account_block(account, day, now)):
+                return 'blocked'
+        state = streak_state.target_state(account, target, now)
+        if (outcome == 'rejected' or _target_failed_today(account, target, now)
+                or (state.get('status') in streak_state.FAILED_STATES and streak_state.state_is_from_today(state, now))):
+            return 'failed'
+        fault = _account_failure_entry_today(account, now)
+        if any(streak_state.target_keys_match(account, target, name) for name in fault.get('affectedTargets') or []):
+            return 'failed'
+        return 'unsent'
+
+
+def _manual_bulk_mode():
+    if not personal_streak.unified_schedule_enabled() or _is_fallback_run():
+        return None
+    if _manual_run_failed_only():
+        return 'failed'
+    if _manual_run_unsent_only():
+        return 'unsent'
+    return None
+
+
 def _pending_failed_targets(user, now):
     targets = []
     account_failure = _account_failure_entry_today(user, now)
@@ -3459,6 +3665,10 @@ def _pending_unsent_targets(user, now):
 
 
 def _scheduled_send_time(user, target_name, send_window, now):
+    if send_window.get('spreadStart'):
+        minute = personal_streak.spread_target_minute(
+            user, target_name, send_window['spreadStart'], send_window['endTime'], now.date())
+        return now.replace(hour=minute // 60, minute=minute % 60, second=0, microsecond=0, fold=0)
     if send_window.get("exactTime"):
         hour, minute = map(int, send_window["exactTime"].split(":"))
         return now.replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -3496,7 +3706,7 @@ def _window_boundary(now, hour):
 def _select_due_targets(user, send_window, now):
     from core import refusal_retry
     scope_ok, schedule_timezone = _sender_scope_timezone(user)
-    if not scope_ok:
+    if not scope_ok or streak_state.platform_risk_active(user, now):
         return [], [], [], _dedupe_group_target_aliases(list(user.get("targets") or []))
     if os.getenv("SPARKFLOW_8610_RETRY_ONLY") == "1":
         # Retired extra-pass mode must never bypass the final fallback policy.
@@ -3647,9 +3857,31 @@ def _select_due_targets(user, send_window, now):
     return due_targets + refusal_retry_targets, already_sent, pending_targets, queued_failures
 
 
+def _note_blocked_account_before_send(user, now):
+    if _PERSONAL_BATCH_PROGRESS.get() is None:
+        return
+    # A failed preflight should not keep retrying an all-terminal batch.
+    if any(not _target_sent_today(user, target, now)
+           and not _target_failed_today(user, target, now)
+           and not _target_unconfirmed_today(user, target, now)
+           and not streak_state.attempt_in_progress(user, target, now)
+           and not streak_state.is_sent_unverified(user, target, now)
+           and not streak_state.fallback_attempted_today(user, target, now)
+           for target in user.get('targets') or []):
+        _note_personal_batch(blocked=True)
+
+
 def _prepare_active_users_for_run(active_config, active_user_data):
     schedule_tz = _schedule_timezone(active_config)
     now = datetime.now(schedule_tz)
+    if bulk := _manual_bulk_mode():
+        result = []
+        for account in active_user_data:
+            targets = [target for target in _dedupe_group_target_aliases(account.get('targets') or [])
+                       if manual_send_bucket(account, target, now) == bulk]
+            if targets:
+                result.append(dict(account, targets=targets))
+        return result
 
     if not _is_manual_run() or _is_fallback_run() or os.getenv("SPARKFLOW_8610_RETRY_ONLY") == "1":
         healthy_users = []
@@ -3669,8 +3901,10 @@ def _prepare_active_users_for_run(active_config, active_user_data):
                     preflight.get("category") or "unknown",
                     preflight.get("reason") or "",
                 )
+                _note_blocked_account_before_send(user, now)
                 continue
             if _account_paused_by_failure_today(user, now):
+                _note_blocked_account_before_send(user, now)
                 continue
             healthy_users.append(user)
         active_user_data = healthy_users
@@ -3853,8 +4087,25 @@ def _coerce_attempt_count(entry):
         return 0
 
 
+def _record_verified_browser(user):
+    def mutate(accounts):
+        matched = _find_matching_account(accounts, user)
+        if matched is None or not session_check.current_sender(matched, user):
+            return False, False
+        session_check.record_check(matched, "send")
+        return True, True
+
+    return update_user_data(mutate, force_reload=True)
+
+
 def _persist_account_send_failure(user, category, reason, attempted_at, affected_targets=None):
     affected_targets = list(affected_targets or [])
+    _note_personal_batch(blocked=True)
+    send_run_telemetry.emit(
+        logger, 'account_failure', mode=send_run_telemetry.account_mode(user, run_mode=_current_run_mode()),
+        category=category, stage=send_run_telemetry.browser_failure_stage(reason),
+        target_count=len(affected_targets),
+    )
 
     def mutate(accounts):
         matched = _find_matching_account(accounts, user)
@@ -3875,9 +4126,20 @@ def _persist_account_send_failure(user, category, reason, attempted_at, affected
         # the bounded retry policy; deleting nickname keys can expose stale
         # stable-id entries and make the planner disagree with dispatch.
         matched["account_failure"] = entry
-        from core import automatic_recovery
+        session_check.record_check(matched, "send", category, attempted_at)
+        from core import automatic_recovery, unified_schedule
         at = parse_sent_at(attempted_at, timezone.utc) or datetime.now(timezone.utc)
-        automatic_recovery.record_account_fault(matched, at, category, attempted_at)
+        if user.get(unified_schedule.TICKET):
+            if str(matched.get('login_generation') or '') != str(user.get('login_generation') or ''):
+                return None, False
+            # Only account-wide guard failures enter the transient cooldown.
+            # A row-level mismatch goes through _persist_browser_send_failure.
+            account_fault = ('browser_page_unavailable' if category in {
+                'friend_identity_unavailable', 'friend_identity_mismatch', 'group_identity_unavailable',
+            } else category)
+            unified_schedule.record_account_fault(matched, user, at, account_fault)
+        else:
+            automatic_recovery.record_account_fault(matched, at, category, attempted_at)
         if category == "browser_cleanup_blocked":
             # Independent sticky safety state: late results must never clear it.
             matched.setdefault("browser_cleanup_blocked", dict(entry))
@@ -3963,7 +4225,7 @@ def _persist_friend_index(user, friend_records, scanned_at, *, scan_complete, mi
         matched["friend_index"] = existing_index
         matched["friend_index_meta"] = meta
         if (scan_complete and friend_records
-                and (matched.get("account_failure") or {}).get("category") != "browser_dialog_blocked"):
+                and (matched.get("account_failure") or {}).get("category") in TEMPORARY_ACCOUNT_FAILURE_CATEGORIES):
             matched.pop("account_failure", None)
         return (dict(existing_index), dict(meta), dict(matched)), True
 
@@ -3981,7 +4243,7 @@ def _persist_friend_index(user, friend_records, scanned_at, *, scan_complete, mi
     user["friend_index_meta"] = dict(meta)
     if scan_complete and friend_records:
         saved_failure = matched_account.get("account_failure") or {}
-        if saved_failure.get("category") == "browser_dialog_blocked":
+        if saved_failure:
             user["account_failure"] = dict(saved_failure)
         else:
             user.pop("account_failure", None)
@@ -4062,11 +4324,17 @@ def _log_rejected_state_transition(action, user, target_name, state, now, *, req
 def _persist_browser_send_failure(user, target_name, message, category, reason, attempted_at, server_receipt=None, override_sent_unverified=False):
     state_now = parse_sent_at(attempted_at, timezone.utc) or datetime.now(timezone.utc)
     rejected = {}
+    platform_risk = category == "send_rejected" and streak_state.platform_refusal(server_receipt)
+    platform_8101 = category == "send_rejected" and streak_state.platform_8101_refusal(server_receipt)
 
     def mutate(accounts):
         matched = _find_matching_account(accounts, user)
         if matched is None:
             return None, False
+        if platform_risk:
+            streak_state.pause_for_platform_risk(matched, user, state_now)
+        if platform_8101:
+            streak_state.pause_for_refusal_8101(matched, user, state_now)
         state = streak_state.mark_failed(
             matched,
             target_name,
@@ -4084,7 +4352,7 @@ def _persist_browser_send_failure(user, target_name, message, category, reason, 
             != state_now.isoformat(timespec="seconds")
         ):
             rejected["state"] = dict(state)
-            return None, False
+            return None, platform_risk
         queue = dict(matched.get("failure_queue") or {})
         existing_entry = streak_state.failure_entry(
             matched,
@@ -4094,7 +4362,8 @@ def _persist_browser_send_failure(user, target_name, message, category, reason, 
         queue[target_name] = {
             "category": category,
             "reason": reason,
-            "message": message,
+            # Refusal diagnostics do not need a copy of the attempted content.
+            "message": "" if category == "send_rejected" else message,
             "firstAttemptAt": existing_entry.get("firstAttemptAt") or attempted_at,
             "lastAttemptAt": attempted_at,
             "attemptCount": _coerce_attempt_count(existing_entry) + 1,
@@ -4107,8 +4376,16 @@ def _persist_browser_send_failure(user, target_name, message, category, reason, 
         # identity in this same mapping. Capture the new receipt before that
         # rekey, otherwise the transaction raises and loses the failure result.
         saved_failure = dict(queue[target_name])
-        from core import automatic_recovery
-        automatic_recovery.record_refusal(matched, target_name, state_now)
+        from core import automatic_recovery, unified_schedule
+        if user.get(unified_schedule.TICKET):
+            if category == 'send_rejected' and override_sent_unverified and _receipt_rejection(server_receipt or {}):
+                unified_schedule.record_outcome(matched, user, target_name, 'rejected')
+                if not platform_risk:
+                    unified_schedule.record_account_healthy(matched, user)
+            else:
+                unified_schedule.record_pre_dispatch_failure(matched, user, target_name, category)
+        elif not platform_risk:
+            automatic_recovery.record_refusal(matched, target_name, state_now)
         return (saved_failure, dict(matched)), True
 
     saved = update_user_data(mutate, force_reload=True)
@@ -4132,6 +4409,10 @@ def _persist_browser_send_failure(user, target_name, message, category, reason, 
         return
 
     queue_entry, matched_account = saved
+    if platform_risk:
+        user["platform_risk_until"] = matched_account["platform_risk_until"]
+    if platform_8101:
+        user["refusal_8101_until"] = matched_account["refusal_8101_until"]
 
     state = streak_state.mark_failed(
         user,
@@ -4181,6 +4462,9 @@ def _persist_browser_pre_enter_unknown(user, target_name, message, attempted_at)
         matched = _find_matching_account(accounts, user)
         if matched is None:
             return None, False
+        from core import unified_schedule
+        if not unified_schedule.record_barrier(matched, user, target_name, state_now):
+            return None, False
         state = streak_state.mark_sent_unverified(
             matched,
             target_name,
@@ -4192,7 +4476,8 @@ def _persist_browser_pre_enter_unknown(user, target_name, message, attempted_at)
         return dict(state), True
 
     try:
-        update_user_data(mutate, force_reload=True)
+        if update_user_data(mutate, force_reload=True) is None:
+            return False
         # update_user_data returns a deepcopy of the mutator result, not an
         # independent durable readback. It may therefore describe a write that
         # was later overwritten before Enter can be dispatched.
@@ -4235,14 +4520,73 @@ def _persist_browser_pre_enter_unknown(user, target_name, message, attempted_at)
             target_name,
         )
         return False
-    streak_state.mark_sent_unverified(
-        user,
-        target_name,
-        strategy="browser",
-        now=state_now,
-        detail="pre_enter_outcome_unknown_barrier",
-    )
+    # Mirror the exact run id and timestamp used by the native readback CAS.
+    user.setdefault("target_states", {})[persisted_ref] = deepcopy(persisted_state)
     return True
+
+
+async def _observe_native_bubble(page, chat_input, user, target, bound_id, label,
+                                 before, dispatch_ms, before_indicator, receipt):
+    """Read after a single click. Never authorize another dispatch here."""
+    from core import receipt_recheck
+    if before is None:
+        return None
+    need_ids = receipt.get('clientMessageFingerprint') or receipt.get('serverMessageFingerprint')
+    for attempt in range(9):
+        if attempt:
+            await asyncio.sleep(0.3)
+        after = await receipt_recheck.native_snapshot(page)
+        indicator = await _detect_send_failure_indicator(page)
+        if indicator and indicator != before_indicator:
+            return None
+        found = receipt_recheck.new_native_emoji(before, after, label, dispatch_ms, receipt=receipt)
+        if not found or (need_ids and not receipt_recheck.native_receipt_matches(found, receipt)):
+            continue
+        if parse_chat_target(target)[0] == 'group':
+            ok, _ = await _verify_open_group_conversation(page, chat_input, bound_id)
+        else:
+            ok, _ = await friend_chat_guard.verify_friend(page, user, target, arm=False, wait=False)
+        return found if ok else None
+    return None
+
+
+def _record_native_pending(user, target, message, dispatch_ms, observation):
+    """Keep the pre-click barrier until the same own sticker is seen in a fresh session."""
+    from core import receipt_recheck
+    ref = streak_state.resolve_target_ref(user, target)
+    before = (user.get("target_states") or {}).get(ref) or {}
+    now = datetime.now(timezone.utc)
+
+    def mutate(accounts):
+        account = _find_matching_account(accounts, user)
+        if (account is None or not same_login_snapshot(account, user)
+                or streak_state.resolve_target_ref(account, target) != ref
+                or streak_state.target_uid_binding(account, target) != streak_state.target_uid_binding(user, target)):
+            return None, False
+        state = (account.get("target_states") or {}).get(ref) or {}
+        if (state.get("status") != streak_state.STATE_SENT_UNVERIFIED
+                or state.get("lastEvidenceDetail") != "pre_enter_outcome_unknown_barrier"
+                or not state.get("sentAt") or state["sentAt"] != before.get("sentAt")
+                or state.get("runId") != before.get("runId")):
+            return None, False
+        state.update(confirmationSource="native_emoji_pending", lastEvidenceDetail="native_emoji_pending")
+        entry = {"status": streak_state.STATE_SENT_UNVERIFIED, "message": message,
+                 "sentAt": state["sentAt"], "confirmationSource": "native_emoji_pending",
+                 "confirmationLevel": "weak", "needsVerification": True,
+                 "confirmationDetail": "已点击互动表情，尚未核实历史记录，不自动重发"}
+        account.setdefault("message_history", {})[target] = entry
+        if observation:
+            receipt_recheck.enqueue_on_receipt_only(
+                account, target, sent_at=state["sentAt"], dispatched_at_ms=dispatch_ms,
+                native_observation=observation, now=now,
+            )
+        return deepcopy(account), True
+
+    updated = update_user_data(mutate, force_reload=True)
+    if updated:
+        for key in ("message_history", "target_states", receipt_recheck.QUEUE_KEY):
+            if key in updated:
+                user[key] = updated[key]
 
 
 def _persist_browser_send_success(
@@ -4253,8 +4597,21 @@ def _persist_browser_send_success(
     server_receipt=None,
     detail="",
     dom_bubble_seen=None,
+    *,
+    original_sent_at=None,
+    baseline_client_id=None,
+    baseline_created_ms=None,
+    dispatch_ms=None,
+    receipt_emoji=None,
+    native_observation=None,
 ):
     state_now = parse_sent_at(sent_at, timezone.utc) or datetime.now(timezone.utc)
+    source_sent_at = original_sent_at or sent_at
+    baseline_client_fingerprint = None
+    if isinstance(baseline_client_id, str) and 1 <= len(baseline_client_id.encode("utf-8")) <= 128:
+        baseline_client_fingerprint = hashlib.sha256(
+            baseline_client_id.encode("utf-8")
+        ).hexdigest()
     strong_receipt = streak_state.receipt_is_strong(server_receipt)
     # A strong receipt means the server accepted the message, but a receipt alone
     # must not be reported as a strong confirmation when the page itself showed no
@@ -4341,10 +4698,58 @@ def _persist_browser_send_success(
         history = dict(matched.get("message_history") or {})
         history[target_name] = dict(strong_entry)
         matched["message_history"] = history
+        if receipt_only:
+            target_ref = streak_state.resolve_target_ref(matched, target_name)
+            states = matched.get("target_states")
+            target_state = states.get(target_ref) if isinstance(states, dict) else None
+            if isinstance(target_state, dict):
+                target_state.update(
+                    confirmationLevel="receipt_only",
+                    confirmationSource="cdp_message_send_receipt_without_dom_bubble",
+                    needsVerification=True,
+                )
+            # Queue the read-only corroboration in this exact storage mutation so
+            # its attempt id and due-at marker are CAS-bound to the receipt-only
+            # history row.  The queue receives metadata only, never ``message``.
+            from core import receipt_recheck
+            job = receipt_recheck.enqueue_on_receipt_only(
+                matched,
+                target_name,
+                sent_at=source_sent_at,
+                dispatched_at_ms=dispatch_ms,
+                baseline_client_fingerprint=baseline_client_fingerprint,
+                baseline_created_ms=baseline_created_ms,
+                **({'receipt_emoji': receipt_emoji, 'native_observation': native_observation}
+                   if receipt_emoji else {}),
+                receipt_client_fingerprint=(server_receipt or {}).get("clientMessageFingerprint"),
+                receipt_server_fingerprint=(server_receipt or {}).get("serverMessageFingerprint"),
+                now=state_now,
+            )
+            if isinstance(job, dict):
+                attempt_id = str(job.get("attemptId") or "")
+                due_at = str(job.get("dueAt") or "")
+                # Resolving a binding can move the nickname key to a stable ref.
+                history = matched['message_history']
+                history_key = target_name if target_name in history else target_ref
+                queued_history = dict(history[history_key])
+                if attempt_id:
+                    queued_history["receiptRecheckAttemptId"] = attempt_id
+                if due_at:
+                    queued_history["delayedVerificationDueAt"] = due_at
+                history[history_key] = queued_history
+                matched["message_history"] = history
+                if isinstance(target_state, dict):
+                    if attempt_id:
+                        target_state["receiptRecheckAttemptId"] = attempt_id
+                    if due_at:
+                        target_state["delayedVerificationDueAt"] = due_at
         streak_state.clear_failure_entries(matched, target_name)
         matched.pop("account_failure", None)
-        from core import recovery_queue
-        if strong_receipt and recovery_queue.enabled():
+        from core import recovery_queue, unified_schedule
+        if user.get(unified_schedule.TICKET):
+            unified_schedule.record_outcome(matched, user, target_name, 'accepted' if strong_receipt else 'unknown')
+            unified_schedule.record_account_healthy(matched, user)
+        elif strong_receipt and recovery_queue.enabled():
             recovery_queue.finish_target(matched, target_name, state_now)
         return dict(matched), True
 
@@ -4373,14 +4778,29 @@ def _persist_browser_send_success(
 
     expected_iso = state_now.isoformat(timespec="seconds")
     if strong_receipt:
-        state = streak_state.mark_send_confirmed(
-            user,
-            target_name,
-            strategy="browser",
-            now=state_now,
-            source="cdp_message_send_receipt",
-            detail=receipt_summary,
+        # Receipt-only enqueue already wrote CAS metadata into the durable state.
+        # Mirror that exact record instead of recreating a same-rank candidate
+        # that may discard receiptRecheckAttemptId/delayedVerificationDueAt.
+        persisted_ref = streak_state.resolve_target_ref(matched_account, target_name)
+        persisted_states = matched_account.get("target_states")
+        persisted_state = (
+            deepcopy(persisted_states.get(persisted_ref))
+            if isinstance(persisted_states, dict)
+            else None
         )
+        if receipt_only and isinstance(persisted_state, dict):
+            target_ref = streak_state.resolve_target_ref(user, target_name)
+            user.setdefault("target_states", {})[target_ref] = persisted_state
+            state = deepcopy(persisted_state)
+        else:
+            state = streak_state.mark_send_confirmed(
+                user,
+                target_name,
+                strategy="browser",
+                now=state_now,
+                source="cdp_message_send_receipt",
+                detail=receipt_summary,
+            )
         state_accepted = bool(
             state.get("status") == streak_state.STATE_SEND_CONFIRMED
             and str(state.get("confirmedAt") or "") == expected_iso
@@ -4399,8 +4819,21 @@ def _persist_browser_send_success(
         )
     if not state_accepted:
         return
+    # Mirror the durable account returned by update_user_data rather than
+    # enqueueing a second attempt against the caller's stale object.
+    if receipt_only:
+        for key in ("receipt_recheck_queue", "receiptRecheckQueue", "receipt_rechecks"):
+            if key in matched_account:
+                user[key] = deepcopy(matched_account[key])
+            else:
+                user.pop(key, None)
     user_history = dict(user.get("message_history") or {})
-    user_history[target_name] = dict(strong_entry)
+    persisted_history = dict(matched_account.get("message_history") or {})
+    if receipt_only and persisted_ref in persisted_history and target_name not in persisted_history:
+        user_history.pop(target_name, None)
+        user_history[persisted_ref] = dict(persisted_history[persisted_ref])
+    else:
+        user_history[target_name] = dict(persisted_history.get(target_name) or strong_entry)
     user["message_history"] = user_history
     streak_state.clear_failure_entries(user, target_name)
     user.pop("account_failure", None)
@@ -4433,8 +4866,10 @@ def _persist_browser_recovery_outcome(
 
 
 def _split_sender_modes(active_config, runnable_user_data):
-    if not active_config.get("useProtocolSender", True):
+    if not active_config.get('useProtocolSender', True):
         return [], runnable_user_data
+    if interactive_emoji.configured(active_config):
+        return (runnable_user_data, []) if active_config.get('protocolDryRun') else ([], runnable_user_data)
 
     from core import refusal_retry
 
@@ -4456,7 +4891,7 @@ def _split_sender_modes(active_config, runnable_user_data):
         for target in targets:
             target_kind = parse_chat_target(target)[0]
             # Group chats have no peer identity contract for the protocol sender.
-            # Strict 8610 retries use the browser claim wrapper, which owns the
+            # Strict 8101 retries use the browser claim wrapper, which owns the
             # shared durable reservation and its independent readback.
             if (
                 target_kind == "group"
@@ -4486,20 +4921,38 @@ def _browser_login_generation_current(user):
             matched = matches[0] if len(matches) == 1 else None
         else:
             matched = _find_matching_account(accounts, user)
-        return (matched is not None
+        risk_paused = matched is not None and (streak_state.platform_risk_active(matched) or streak_state.refusal_8101_active(matched))
+        return (matched is not None and not (risk_paused and not streak_state.manual_risk_retry_active())
+                and session_check.current_sender(matched, user)
                 and normalize_unique_id(matched.get("unique_id")) == normalize_unique_id(user.get("unique_id"))
                 and str(matched.get("login_generation") or "") == str(user.get("login_generation") or ""))
     except Exception:
         return False
 
 
+async def _browser_dispatch_is_current(user, target_name):
+    from core import automatic_recovery, unified_schedule
+    if get_config(force_reload=True).get("protocolDryRun"):
+        return False
+    if user.get(unified_schedule.TICKET):
+        return unified_schedule.permitted(user, target_name, dispatch=True)
+    return (automatic_recovery.dispatch_allowed(user, target=target_name)
+            and not send_pause.should_pause_sending() and personal_streak.authorized(user)
+            and personal_streak.within_send_window(user)
+            and _browser_login_generation_current(user))
+
+
+async def _dispatch_browser_emoji_if_current(user, page, chat_input, target_name, bound_id, label):
+    if not await _browser_dispatch_is_current(user, target_name):
+        return False
+    if parse_chat_target(target_name)[0] == 'group':
+        return bool(bound_id) and await saas_group_guard.click_interactive_emoji(page, chat_input, bound_id, label)
+    return await friend_chat_guard.click_interactive_emoji(page, user, target_name, label)
+
+
 async def _dispatch_browser_enter_if_current(user, chat_input, target_name=None):
     # Read inside the dispatch task, not before it is queued by the stage wrapper.
-    from core import automatic_recovery
-    if (not automatic_recovery.dispatch_allowed(user, target=target_name)
-            or send_pause.should_pause_sending() or not personal_streak.authorized(user)
-            or not personal_streak.within_send_window(user)
-            or not _browser_login_generation_current(user)):
+    if not await _browser_dispatch_is_current(user, target_name):
         return False
     await chat_input.press("Enter")
     return True
@@ -4516,22 +4969,33 @@ def _mark_browser_target_in_flight(
     effective_run_id = str(run_id or _ACTIVE_RUN_ID or "")
     if not effective_run_id:
         return False
-    from core import automatic_recovery, recovery_queue
+    from core import automatic_recovery, recovery_queue, unified_schedule
+    unified = user.get(unified_schedule.TICKET)
+    if unified and not unified_schedule.permitted(user, target_name):
+        return False
     if user.get(automatic_recovery.TICKET):
         return automatic_recovery.claim(user, target_name, effective_run_id)
     if recovery_queue.enabled() and os.getenv('SPARKFLOW_RECOVERY_PASS') == '1':
         return False  # A recovery tick requires its single-target ticket.
     from core import refusal_retry
-    now = datetime.now(_schedule_timezone())
-    scope_ok, schedule_timezone = _sender_scope_timezone(user)
+    now = unified_schedule.clock() if unified else datetime.now(_schedule_timezone())
+    scope_ok, schedule_timezone = (True, _schedule_timezone()) if unified else _sender_scope_timezone(user)
     if not scope_ok:
         return False
+    bulk = None if unified else _manual_bulk_mode()
 
     def permission(account):
+        risk_paused = streak_state.platform_risk_active(account, now) or streak_state.refusal_8101_active(account, now)
+        if risk_paused and not streak_state.manual_risk_retry_active():
+            return False, False
         # A QR/manual re-login supersedes an already-running browser session.
         # Explicit retries do not authorize an old session to use the new row.
         if str(account.get("login_generation") or "") != str(user.get("login_generation") or ""):
             return False, False
+        if unified:
+            return True, False  # the coordinator never widens into same-day refusal retry
+        if bulk:
+            return manual_send_bucket(account, target_name, now) == bulk, False
         before = streak_state.target_state(account, target_name, now)
         if not allow_retry:
             if refusal_retry.used_today(account, target_name, now, schedule_timezone=schedule_timezone):
@@ -4611,7 +5075,7 @@ def _mark_browser_target_in_flight(
     persisted = update_user_data(mutate, force_reload=True)
     if persisted is None:
         return False
-    if refusal_retry.used_today(persisted, target_name, now, schedule_timezone=schedule_timezone):
+    if not bulk and refusal_retry.used_today(persisted, target_name, now, schedule_timezone=schedule_timezone):
         # The quota is consumed even if the process dies before clicking Send.
         user[refusal_retry.KEY] = dict(persisted.get(refusal_retry.KEY) or {})
         accounts = get_userData(force_reload=True)
@@ -4895,14 +5359,18 @@ def _browser_account_timeout_seconds(friend_scan_config, target_count):
 async def run_browser_tasks(
     active_config, browser_user_data, *, run_id="", fallback=False, allow_retry=False,
 ):
-    if send_pause.should_pause_sending():
-        logger.info("Skipping browser sender: sending is temporarily paused")
+    if active_config.get("protocolDryRun") or send_pause.should_pause_sending():
+        if browser_user_data:
+            _note_personal_batch(blocked=True)
+        logger.info("Skipping browser sender during pause or dry run")
         return
     from core import recovery_queue
     ticket = next((user.get('_automatic_recovery') for user in browser_user_data
                    if user.get('_automatic_recovery')), None)
-    if not recovery_queue.allowed_now(
+    if not personal_streak.unified_schedule_enabled() and not recovery_queue.allowed_now(
             datetime.now(_schedule_timezone()), day=ticket.get('day') if ticket else None):
+        if browser_user_data:
+            _note_personal_batch(blocked=True)
         logger.info('Skipping browser sender: daily sending protection')
         return
     if browser_user_data and not all("_personal_scope" in user for user in browser_user_data):
@@ -4935,10 +5403,25 @@ async def _run_browser_tasks(
         network_mode = douyin_network_modes()[0]
     else:
         # Retain the established disposable-context preflight for legacy runs.
-        network_mode = await select_douyin_network_mode(
-            CREATOR_HOME_URL,
-            profile_name=_account_profile_name(browser_user_data[0]),
-        )
+        try:
+            network_mode = await select_douyin_network_mode(
+                CREATOR_HOME_URL,
+                profile_name=_account_profile_name(browser_user_data[0]),
+            )
+        except BrowserCapacityUnavailable as exc:
+            send_run_telemetry.emit(logger, 'account_deferred',
+                                    mode=send_run_telemetry.account_mode(browser_user_data[0], allow_retry, _current_run_mode()),
+                                    category='browser_capacity', stage='browser_launch',
+                                    capacity_reason=exc.details.get('reason'),
+                                    target_count=sum(len(user.get('targets') or []) for user in browser_user_data))
+            return
+        except RuntimeError as exc:
+            if not browser_user_data[0].get('_unified_ticket') or not str(exc).startswith('Douyin network preflight failed:'):
+                raise
+            user = browser_user_data[0]
+            _persist_account_send_failure(user, 'network_unavailable', 'Douyin network preflight failed',
+                                          datetime.now(timezone.utc).isoformat(), user.get('targets'))
+            return
     logger.info("Selected Douyin task network route=%s", network_mode)
     semaphore = asyncio.Semaphore(active_config["taskCount"] if active_config["multiTask"] else 1)
     tasks = []
@@ -5012,15 +5495,21 @@ async def do_user_task(
     allow_retry=False,
 ):
     async with semaphore:
+        telemetry_mode = send_run_telemetry.account_mode(user, allow_retry, _current_run_mode())
         if send_pause.should_pause_sending():
+            _note_personal_batch(blocked=True)
+            send_run_telemetry.emit(logger, 'account_skipped', mode=telemetry_mode, category='sending_paused')
             return
         if not personal_streak.authorized(user):
             logger.info("Skipping account because its personal sending authorization changed")
+            send_run_telemetry.emit(logger, 'account_skipped', mode=telemetry_mode, category='personal_authorization_changed')
             return
         account_name = user.get("username", "unknown")
         lock_key = _account_profile_name(user)
         if lock_key in _BLOCKED_BROWSER_LOCKS:
+            _note_personal_batch(blocked=True)
             logger.error("Browser account blocked: previous cleanup is unproven")
+            send_run_telemetry.emit(logger, 'account_skipped', mode=telemetry_mode, category='browser_cleanup_blocked')
             return
         account_lock_handle = None
         account_lock_path = None
@@ -5029,11 +5518,18 @@ async def do_user_task(
         operation_tasks = set()
         owner_token = _BROWSER_OPERATION_OWNER.set(operation_tasks)
         try:
-            (
-                account_lock_handle,
-                account_lock_path,
-                account_lock_token,
-            ) = await _acquire_browser_account_lock(user, account_name)
+            # A busy profile must not stall every other account in this round.
+            automatic = bool(user.get('_unified_ticket'))
+            try:
+                account_lock_handle, account_lock_path, account_lock_token = (
+                    await _acquire_browser_account_lock(user, account_name, wait_seconds=0)
+                    if automatic else await _acquire_browser_account_lock(user, account_name)
+                )
+            except RuntimeError as exc:
+                if automatic and str(exc).startswith('timed out waiting for browser account lock'):
+                    logger.info('Busy browser, deferring account until next scheduled batch')
+                    return
+                raise
             timeout_seconds = _browser_account_timeout_seconds(
                 friend_scan_config,
                 len(user.get("targets") or []),
@@ -5052,6 +5548,13 @@ async def do_user_task(
                     first_index = len(configured_modes)
                 # Sender route fallback is one bounded retry, never a route loop.
                 route_modes = configured_modes[first_index:first_index + 2] or (network_mode,)
+            if user.get('_unified_ticket'):
+                from core import unified_schedule
+                ticket = user['_unified_ticket']
+                remaining = (ticket['dispatch_until'] - unified_schedule.clock()).total_seconds()
+                if remaining <= 0:
+                    return
+                timeout_seconds = min(timeout_seconds, remaining)
             account_deadline = asyncio.get_running_loop().time() + timeout_seconds
             for route_index, active_network_mode in enumerate(route_modes):
                 remaining_seconds = account_deadline - asyncio.get_running_loop().time()
@@ -5097,6 +5600,13 @@ async def do_user_task(
                 except BrowserStageTimeout as exc:
                     # Never replace in-flight/unknown or confirmed target outcomes.
                     _record_browser_stage_failure(user, exc, user.get("targets") or [])
+                    break
+                except BrowserCapacityUnavailable as exc:
+                    # No send was attempted; keep the queue due for the next tick.
+                    send_run_telemetry.emit(logger, 'account_deferred', mode=telemetry_mode,
+                                            category='browser_capacity', stage='browser_launch',
+                                            capacity_reason=exc.details.get('reason'),
+                                            target_count=len(user.get('targets') or []))
                     break
                 except Exception as exc:
                     if classify_browser_failure("browser_launch", exc) != "browser_resource_unavailable":
@@ -5152,17 +5662,22 @@ async def _do_user_task_locked(
     # Recheck the durable ledger under the lock immediately before launch.
     latest = _find_matching_account(get_userData(force_reload=True), user)
     eligibility_account = latest if latest is not None else user
-    if (eligibility_account.get("browser_cleanup_blocked")
+    if (not session_check.current_sender(eligibility_account, user)
+            or eligibility_account.get("browser_cleanup_blocked")
             or (eligibility_account.get("account_failure") or {}).get("category") == "browser_cleanup_blocked"):
+        _note_personal_batch(blocked=True)
         return
-    if not allow_retry and _account_paused_by_failure_today(
-            eligibility_account, datetime.now(_schedule_timezone())):
+    if (not user.get('_unified_ticket') and not _manual_bulk_mode() and not allow_retry
+            and _account_paused_by_failure_today(eligibility_account, datetime.now(_schedule_timezone()))):
+        _note_personal_batch(blocked=True)
+        send_run_telemetry.emit(logger, 'account_skipped', mode=send_run_telemetry.account_mode(user, allow_retry, _current_run_mode()), category='account_cooldown', stage='browser_launch')
         return
     targets = _browser_prelaunch_targets(
         eligibility_account, targets, allow_retry, scope_user=user
     )
     if not targets:
         logger.info("Skipping browser launch: dispatch eligibility guard denied all targets")
+        send_run_telemetry.emit(logger, 'account_skipped', mode=send_run_telemetry.account_mode(user, allow_retry, _current_run_mode()), category='dispatch_ineligible', stage='browser_launch')
         return
 
     owned_playwright = None
@@ -5179,6 +5694,7 @@ async def _do_user_task_locked(
                 _account_profile_name(user),
                 root=profile_config["root"],
                 network_mode=network_mode,
+                service_workers="block",
             )
             session_state["launch_pending"] = False
             logger.info("Opened persistent browser profile for %s at %s", account_name, profile_dir)
@@ -5191,12 +5707,16 @@ async def _do_user_task_locked(
                 profile_name=_account_profile_name(user),
             )
             browser = owned_browser
-            context = await browser.new_context()
+            context = await browser.new_context(service_workers="block")
 
         session_state["launch_pending"] = False
         context.set_default_navigation_timeout(120000)
         context.set_default_timeout(120000)
-    except BaseException:
+    except BaseException as exc:
+        if isinstance(exc, BrowserCapacityUnavailable) and all(
+                handle is None for handle in (context, owned_browser, owned_playwright)):
+            # Admission denial is proved prelaunch, not uncertain browser cleanup.
+            session_state['launch_pending'] = False
         await _cleanup_browser_session(
             None, context, owned_playwright, session_state, browser=owned_browser
         )
@@ -5204,17 +5724,26 @@ async def _do_user_task_locked(
     yielded_targets = set()
     group_scan_errors = []
     persisted_group_error_targets = set()
+    failed_selection_targets = set()
     page = None
     uid_collector = None
     session_diagnostics = None
     action_gate = None
+    identity_gate = None
     home_navigation = {"tracking": False, "committed": False, "completed": False}
 
     def note_home_commit(_frame):
         home_navigation["committed"] = True
 
     try:
+        # Create the one-shot gate before navigation, then scope its route to
+        # this sender page only. A fresh key correlates the in-memory refresh
+        # with the final protobuf without persisting identity values.
+        identity_gate = identity_security.IdentitySecurityGate(
+            context, key=os.urandom(32)
+        )
         page = await _run_browser_stage("new_page", context.new_page())
+        await _run_browser_stage("install_identity_gate", identity_gate.install(page))
         # Observe startup/navigation faults too, before any visit or target scan.
         # The separate attempt collector/receipt and all send guards stay intact.
         from core.send_diagnostics import attach_passive_send_diagnostics
@@ -5262,6 +5791,11 @@ async def _do_user_task_locked(
                 await ensure_chat_page_ready(page, account_name)
             await asyncio.sleep(3)
             await _run_browser_stage("login_check", ensure_not_login_required(page, account_name, "open_chat_page"))
+            # One identity check for this session, before any target lookup or cookie publication.
+            await _run_browser_stage("account_identity", session_check.verify_browser(context, user), timeout_seconds=18)
+            if not await asyncio.to_thread(_record_verified_browser, user):
+                logger.warning("Account changed or blocked during browser login check")
+                return
             cookie_export_safe = True
             if profile_config["enabled"] and profile_config["refreshStoredCookiesAfterLogin"]:
                 await _run_browser_stage("refresh_cookies", refresh_stored_cookies_from_profile(
@@ -5285,6 +5819,9 @@ async def _do_user_task_locked(
             return
 
         logger.info("Account %s started the message flow", account_name)
+        telemetry_key = send_attempt_telemetry.open_key()
+        telemetry_session = uuid.uuid4().hex if telemetry_key is not None else ""
+        telemetry_sequence = 0
         try:
             index_targets = targets
             last_message = ""
@@ -5296,6 +5833,7 @@ async def _do_user_task_locked(
                     account_name,
                     len(targets),
                 )
+            picker_cleanup_failed = False
             async for target_name in _bounded_target_scan(_scan_delivery_targets(
                 page,
                 user,
@@ -5305,7 +5843,13 @@ async def _do_user_task_locked(
                 index_targets=index_targets,
                 uid_collector=uid_collector,
                 group_scan_errors=group_scan_errors,
-            ), max(30, float(friend_scan_config.get("maxScanSeconds") or 300))):
+                failed_selection_targets=failed_selection_targets,
+            ), max(30, float(friend_scan_config.get("maxScanSeconds") or 300)),
+                    stop=lambda: picker_cleanup_failed):
+                if user.get('_unified_ticket'):
+                    from core import unified_schedule
+                    if not unified_schedule.begin_target(user, target_name):
+                        return
                 if not personal_streak.authorized(user):
                     logger.info("Stopping account because its personal sending authorization changed")
                     return
@@ -5316,18 +5860,60 @@ async def _do_user_task_locked(
                 send_receipt = {}
                 group_guard_required = False
                 saas_editor_input = False
+                emoji_label = None
+                emoji_picker_open = False
+                im_observer_summary = None
+                bound_id = None
+                telemetry_sequence += 1
+                telemetry_time = datetime.now(timezone.utc) if telemetry_key is not None else None
+                telemetry_enter = False
+                telemetry_echo = None
+                telemetry_summary = None
+                telemetry_error = None
+                telemetry_preflight = None
+                telemetry_postcheck = None
+                telemetry_response_ms = None
+                telemetry_diag_before = None
                 try:
                     await _run_browser_stage("debug_selected", save_debug_artifacts(page, account_name, target_name, "selected-friend"))
                     chat_input, selector_used = await _run_browser_stage("locate_chat_input", locate_chat_input(page))
                     saas_editor_input = selector_used == _SAAS_CHAT_INPUT_SELECTOR
                     logger.info("Using chat input selector %s for %s/%s", selector_used, account_name, target_name)
-                    if parse_chat_target(target_name)[0] != "group":
+                    target_kind = parse_chat_target(target_name)[0]
+                    if target_kind != "group":
                         await _require_friend_chat(page, user, target_name, wait=True)
+                    feedback_before = await _run_browser_stage(
+                        "visible_ui_feedback", send_diagnostics.visible_ui_feedback(page))
+                    if session_diagnostics is not None:
+                        try:
+                            telemetry_diag_before = session_diagnostics.snapshot()
+                        except Exception:
+                            telemetry_diag_before = None
+                    telemetry_preflight = {
+                        "friend_binding_complete": bool(
+                            target_kind == "group" or streak_state.target_uid_binding(user, target_name)),
+                        "conversation_verified": True,
+                        "login_prompt_absent": not bool(feedback_before.get("login")),
+                        "ui_restriction": bool(feedback_before.get("restriction")),
+                        "ui_verification": bool(feedback_before.get("verification")),
+                    }
 
                     previous_entry = streak_state.history_entry(user, target_name, schedule_now.tzinfo)
                     previous_message = str(previous_entry.get("message") or "")
                     message = build_message(previous_message=previous_message, last_message=last_message)
                     last_message = message
+                    if interactive_emoji.configured(current_message_config() or {}):
+                        emoji_label = interactive_emoji.label_for(message)
+                    if emoji_label:
+                        if (not saas_editor_input or
+                                (parse_chat_target(target_name)[0] == 'group'
+                                 and not get_bound_group_conversation_id(user, target_name))):
+                            raise interactive_emoji.EmojiUnavailable()
+                        if await _run_browser_stage('emoji_check_editor', saas_editor.read_state(chat_input)) != 'empty':
+                            raise interactive_emoji.EmojiUnavailable()
+                        emoji_picker_open = True
+                        if not await _run_browser_stage('emoji_open_picker', interactive_emoji.open_picker(page, chat_input)):
+                            raise interactive_emoji.EmojiUnavailable()
                     logger.info(
                         "Prepared message for %s/%s length=%s previousMatch=%s",
                         account_name,
@@ -5335,15 +5921,33 @@ async def _do_user_task_locked(
                         len(message),
                         bool(previous_message and previous_message == message),
                     )
-                    last_own_message_before = await _run_browser_stage("last_message_read", snapshot_last_own_message(
-                        page,
-                        chat_input=chat_input,
-                    ))
+                    if not emoji_label:
+                        last_own_message_before = await _run_browser_stage("last_message_read", snapshot_last_own_message(
+                            page,
+                            chat_input=chat_input,
+                        ))
                     logger.info(
                         "Last own message before send for %s/%s length=%s",
                         account_name,
                         target_name,
                         len((last_own_message_before or {}).get("text", "")),
+                    )
+
+                    # Force-refresh official identity material before claiming
+                    # the durable send lease. A verification challenge therefore
+                    # leaves this target wholly unattempted and records zero Enter.
+                    identity_meta = await _run_browser_stage(
+                        "identity_security_refresh",
+                        identity_gate.refresh(page),
+                        timeout_seconds=20,
+                    )
+                    logger.info(
+                        "Identity security refresh for %s/%s token=%s device=%s aid=%s",
+                        account_name,
+                        target_name,
+                        identity_meta.get("tokenPresent") is True,
+                        identity_meta.get("deviceShape"),
+                        identity_meta.get("aid"),
                     )
 
                     ensure_browser_resources("session")
@@ -5361,11 +5965,18 @@ async def _do_user_task_locked(
                             target_name,
                         )
                         continue
-                    await _type_browser_message_checked(chat_input, message, saas_editor_input=saas_editor_input)
+                    if not emoji_label:
+                        await _type_browser_message_checked(chat_input, message, saas_editor_input=saas_editor_input)
+                        await _run_browser_stage("debug_typed", save_debug_artifacts(page, account_name, target_name, "typed-message"))
 
-                    await _run_browser_stage("debug_typed", save_debug_artifacts(page, account_name, target_name, "typed-message"))
-
-                    im_observer_summary = await _run_browser_stage("start_observer", start_im_send_observer(page, account_name, target_name))
+                    # Native stickers can bypass the text endpoint. Listen for a
+                    # refusal if available, but never require CDP to open the picker.
+                    dispatch_window = asyncio.Event()
+                    observe = start_im_send_observer(
+                        page, account_name, target_name, projection_key=telemetry_key,
+                        dispatch_window=dispatch_window,
+                    )
+                    im_observer_summary = await _run_browser_stage('start_observer', observe)
                     # Baseline the failure indicator while the message is still
                     # sitting in the input: anything on the page now predates
                     # this send and must not veto the confirmation below.
@@ -5386,6 +5997,9 @@ async def _do_user_task_locked(
                                 except Exception:
                                     pass
                                 raise RuntimeError(f"group_identity_unavailable before barrier: {verify_reason}")
+                        # A barrier write may have succeeded even if its readback fails.
+                        # From here on a blocked run must not reopen the whole batch.
+                        _note_personal_batch(attempted=True)
                         if not _persist_browser_pre_enter_unknown(
                             user,
                             target_name,
@@ -5395,6 +6009,7 @@ async def _do_user_task_locked(
                             # No Enter was dispatched, so do not turn a storage
                             # outage into a retryable post-send outcome. Stop this
                             # account until its durable ledger is available.
+                            _note_personal_batch(blocked=True)
                             logger.error(
                                 "Aborting account %s before Enter: group resend barrier could not be persisted for %s",
                                 account_name,
@@ -5412,24 +6027,29 @@ async def _do_user_task_locked(
                                     pass
                                 raise RuntimeError(f"group_identity_unavailable before Enter: {verify_reason}")
                     if not personal_streak.authorized(user):
-                        await chat_input.fill("")
+                        if not emoji_label:
+                            await chat_input.fill("")
                         logger.info("Stopping before send because personal authorization changed")
                         return
-                    if not personal_streak.within_send_window(user):
-                        await chat_input.fill("")
+                    if not user.get('_unified_ticket') and not personal_streak.within_send_window(user):
+                        if not emoji_label:
+                            await chat_input.fill("")
                         logger.info("Stopping before send because the personal end time has passed")
                         return
                     if parse_chat_target(target_name)[0] != "group":
                         # Friends need the same durable unknown-outcome barrier:
                         # an in-flight lease alone becomes retryable on expiry.
+                        # A barrier write may have succeeded even if its readback fails.
+                        # From here on a blocked run must not reopen the whole batch.
+                        _note_personal_batch(attempted=True)
                         if not _persist_browser_pre_enter_unknown(
                             user, target_name, message,
                             datetime.now(timezone.utc).isoformat(timespec="seconds"),
                         ):
+                            _note_personal_batch(blocked=True)
                             logger.error("Aborting before Enter: durable resend barrier unavailable")
                             return
-                        await _require_friend_chat(page, user, target_name, arm=True)
-                    if parse_chat_target(target_name)[0] == "group" and (
+                    if not emoji_label and parse_chat_target(target_name)[0] == "group" and (
                             selector_used == _SAAS_CHAT_INPUT_SELECTOR or await im_ui.is_saas_ui(page)):
                         # A proven SaaS editor must not lose its guard merely
                         # because navigation removed the shell after locating it.
@@ -5452,18 +6072,66 @@ async def _do_user_task_locked(
                             gate_result.get("waited_ms"),
                             gate_result.get("reports"),
                         )
+                    if not emoji_label and not _browser_login_generation_current(user):
+                        cookie_export_safe = False
+                        return
                     confirmation_context = {}
-                    if saas_editor_input:
+                    dispatch_ms = None
+                    if saas_editor_input and not emoji_label:
                         state = await _run_browser_stage('input_before_dispatch', saas_editor.read_state(chat_input, message))
                         if state != 'expected':
                             raise RuntimeError('input_mismatch_before_dispatch')
-                        confirmation_context['saas_since_ms'] = time.time_ns() // 1_000_000
-                    logger.info("Pressing Enter to send message for %s/%s", account_name, target_name)
-                    if not await _run_browser_stage("dispatch_enter", _dispatch_browser_enter_if_current(user, chat_input, target_name)):
+                        dispatch_ms = time.time_ns() // 1_000_000
+                        confirmation_context['saas_since_ms'] = dispatch_ms
+                    emoji_socket_before = None
+                    if emoji_label:
+                        from core import receipt_recheck
+                        emoji_before = await _run_browser_stage(
+                            "emoji_baseline", receipt_recheck.native_snapshot(page))
+                        if session_diagnostics is not None:
+                            try:
+                                emoji_socket_before = session_diagnostics.im_socket_counts()
+                            except Exception:
+                                pass  # Diagnostics never fence or authorize dispatch.
+                        logger.info('Selecting native interactive emoji for %s/%s', account_name, target_name)
+                    else:
+                        logger.info('Pressing Enter to send message for %s/%s', account_name, target_name)
+                    # Do not infer 'not attempted' from a missing response or
+                    # diagnostics. The upcoming dispatch can be ambiguous.
+                    if dispatch_ms is None:
+                        dispatch_ms = time.time_ns() // 1_000_000
+                    _note_personal_batch(attempted=True)
+                    telemetry_enter = True
+                    if telemetry_key is not None:
+                        telemetry_time = datetime.now(timezone.utc)
+                    # This is the final awaited recipient proof. The identity
+                    # request gate is armed synchronously afterwards and the
+                    # Enter/native-item dispatch is the next awaited operation.
+                    if parse_chat_target(target_name)[0] == "group" and bound_id:
+                        verified, verify_reason = await _run_browser_stage(
+                            "verify_group_identity_final",
+                            _verify_open_group_conversation(page, chat_input, bound_id),
+                        )
+                        if not verified:
+                            raise RuntimeError(
+                                f"group_identity_unavailable before dispatch: {verify_reason}"
+                            )
+                    elif parse_chat_target(target_name)[0] != "group" and not emoji_label:
+                        await _require_friend_chat(page, user, target_name, arm=True)
+                    identity_gate.arm()
+                    dispatch_window.set()
+                    dispatch = (_dispatch_browser_emoji_if_current(user, page, chat_input, target_name, bound_id, emoji_label)
+                                if emoji_label else _dispatch_browser_enter_if_current(user, chat_input, target_name))
+                    dispatch_stage = 'dispatch_emoji' if emoji_label else 'dispatch_enter'
+                    if not await _run_browser_stage(dispatch_stage, dispatch):
+                        # The durable pre-Enter barrier has already been written.
+                        # Keep the outcome conservative rather than replaying.
+                        _note_personal_batch(blocked=True)
+                        telemetry_enter = False
                         cookie_export_safe = False
                         logger.info("Stopping old browser session: saved login changed at dispatch")
                         return
-                    if (parse_chat_target(target_name)[0] != "group"
+                    if (not emoji_label and parse_chat_target(target_name)[0] != "group"
                             and friend_chat_guard.guard_enabled()):
                         allowed = await _run_browser_stage("friend_dispatch_guard", friend_chat_guard.dispatch_was_allowed(page))
                         if not allowed:
@@ -5476,15 +6144,58 @@ async def _do_user_task_locked(
                             raise friend_chat_guard.FriendIdentityError(
                                 "group_identity_unavailable: Enter blocked at dispatch",
                                 category="group_identity_unavailable")
-                    sent_ok, detail = await _run_browser_stage("confirm_message", confirm_message_sent(
-                        page,
-                        chat_input,
-                        message,
-                        before_snapshot=last_own_message_before,
-                        before_indicator=pre_send_indicator,
-                        **confirmation_context,
-                    ))
-                    im_summary = await _run_browser_stage("read_observer", im_observer_summary())
+                    if emoji_label:
+                        # Only evaluate the native bubble after checking explicit refusals.
+                        sent_ok, detail = False, 'interactive_emoji_awaiting_evidence'
+                    else:
+                        sent_ok, detail = await _run_browser_stage('confirm_message', confirm_message_sent(
+                            page, chat_input, message, before_snapshot=last_own_message_before,
+                            before_indicator=pre_send_indicator, **confirmation_context,
+                        ))
+                    telemetry_echo = None if emoji_label else sent_ok
+                    if telemetry_time is not None:
+                        telemetry_response_ms = max(
+                            0, min(int((datetime.now(timezone.utc) - telemetry_time).total_seconds() * 1000), 300000))
+                    if emoji_label:
+                        # A completed DOM click is not proof that the page called
+                        # its IM sender. Give any explicit refusal time to arrive.
+                        im_summary = await _run_browser_stage(
+                            "read_observer", im_observer_summary(extra_wait_seconds=interactive_emoji.RECEIPT_WAIT_SECONDS))
+                        passive = im_summary.get('passive_diagnostics') or {}
+                        if emoji_socket_before is not None:
+                            try:
+                                socket_after = session_diagnostics.im_socket_counts()
+                                logger.info('Native emoji IM socket activity after click: %s',
+                                            {key: value - emoji_socket_before[key] for key, value in socket_after.items()})
+                            except Exception:
+                                pass  # Diagnostic faults must not change the receipt verdict.
+                        logger.info(
+                            "Native emoji attempt: click_returned=true observation=%s wait_budget_s=%d "
+                            "context_send_failures=%d sdk_warnings=%d page_errors=%d observer_error=%s",
+                            interactive_emoji.observation_stage(im_summary), interactive_emoji.RECEIPT_WAIT_SECONDS,
+                            passive.get('context_send_failures', 0), passive.get('sdk_warnings', 0),
+                            passive.get('page_errors', 0), bool(im_summary.get('error')),
+                        )
+                    else:
+                        im_summary = await _run_browser_stage("read_observer", im_observer_summary())
+                    telemetry_summary = im_summary
+                    passive_summary = im_summary.get("passive_diagnostics") or {}
+                    before_history = (telemetry_diag_before or {}).get("context_history_responses", 0)
+                    after_history = passive_summary.get("context_history_responses", 0)
+                    telemetry_postcheck = {
+                        "history_response_delta": max(0, int(after_history) - int(before_history)),
+                        "history_response_observed": int(after_history) > int(before_history),
+                        "page_echo_after_rejection": bool(sent_ok),
+                    }
+                    if session_diagnostics is not None:
+                        try:
+                            socket_now = session_diagnostics.im_socket_counts()
+                            telemetry_postcheck.update({
+                                "ws_inbound_delta": int(socket_now.get("im_socket_inbound_frames", 0)),
+                                "ws_outbound_delta": int(socket_now.get("im_socket_outbound_frames", 0)),
+                            })
+                        except Exception:
+                            pass
                     logger.info(
                         "IM send observer summary for %s/%s: request=%s response=%s events=%s error=%s",
                         account_name,
@@ -5496,13 +6207,49 @@ async def _do_user_task_locked(
                     )
                     send_receipt = im_summary.get("send_receipt") or {}
                     server_ok = bool(send_receipt.get("ok"))
+                    if streak_state.receipt_is_strong(send_receipt):
+                        send_run_telemetry.note('platform_accepted')
+                    elif _receipt_rejection(send_receipt):
+                        send_run_telemetry.note('explicit_rejection')
+                    else:
+                        send_run_telemetry.note('no_strong_receipt')
                     detail = (
                         f"{detail}; im_observer request={im_summary.get('send_request_seen')} "
                         f"response={im_summary.get('send_response_seen')} serverOk={server_ok} "
                         f"logid={send_receipt.get('logid', '')} reason={send_receipt.get('reason', '')}"
                     )
-                    await _run_browser_stage("debug_after_send", save_debug_artifacts(page, account_name, target_name, "after-send"))
+                    if streak_state.platform_refusal(send_receipt):
+                        raise BrowserSendRejected("platform risk 8610", _receipt_rejection(send_receipt))
+                    if not user.get('_unified_ticket'):
+                        await _run_browser_stage("debug_after_send", save_debug_artifacts(page, account_name, target_name, "after-send"))
 
+                    observation = None
+                    if emoji_label:
+                        rejection = _receipt_rejection(send_receipt)
+                        if rejection:
+                            raise BrowserSendRejected('server refused the interactive emoji; ' + detail, rejection)
+                        ambiguous = im_summary.get('ambiguous_send') or send_receipt.get('reason')
+                        if not ambiguous:
+                            try:
+                                observation = await _run_browser_stage(
+                                    'emoji_after_click', _observe_native_bubble(
+                                        page, chat_input, user, target_name, bound_id, emoji_label,
+                                        emoji_before, dispatch_ms, pre_send_indicator, send_receipt),
+                                    timeout_seconds=5)
+                            except (BrowserStageTimeout, PlaywrightError, friend_chat_guard.FriendIdentityError):
+                                # Lost page evidence cannot invalidate an accepted receipt.
+                                logger.info('Native bubble observation unavailable')
+                        sent_ok = receipt_recheck.native_receipt_matches(observation, send_receipt)
+                        telemetry_echo = bool(observation)
+                        detail = 'native_emoji_matched' if sent_ok else 'native_emoji_unverified'
+                    if emoji_label and (ambiguous or not im_summary.get('enabled')
+                                        or not streak_state.receipt_is_strong(send_receipt)):
+                        _record_native_pending(user, target_name, message, dispatch_ms, observation)
+                        logger.info("Native emoji pending verification, new own bubble=%s", bool(observation))
+                        await _sleep_with_log(_random_delay_seconds(
+                            send_strategy, "messageIntervalSecondsMin", "messageIntervalSecondsMax"),
+                            "Delaying next browser message", account_name)
+                        continue
                     if im_summary.get("enabled"):
                         if not im_summary.get("send_request_seen"):
                             raise RuntimeError(f"server send request was not observed; {detail}")
@@ -5520,18 +6267,25 @@ async def _do_user_task_locked(
                     elif not sent_ok:
                         raise RuntimeError(detail)
 
-                    logger.info("Message send confirmed for %s/%s by server receipt: %s", account_name, target_name, detail)
+                    logger.info("Browser send evidence for %s/%s: %s", account_name, target_name, detail)
+                    persisted_sent_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
                     _persist_browser_send_success(
                         user,
                         target_name,
                         message,
-                        datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        persisted_sent_at,
                         server_receipt=send_receipt,
                         # The observer proves the server accepted the message; the
                         # own-message bubble count proves the page rendered it. With
                         # the observer enabled only the former was required, so a
                         # receipt without a visible bubble used to count as success.
                         dom_bubble_seen=bool(sent_ok),
+                        original_sent_at=persisted_sent_at,
+                        baseline_client_id=(last_own_message_before or {}).get("clientId"),
+                        baseline_created_ms=(last_own_message_before or {}).get("createdMs"),
+                        dispatch_ms=dispatch_ms,
+                        receipt_emoji=emoji_label,
+                        native_observation=observation,
                     )
                     interval = _random_delay_seconds(
                         send_strategy,
@@ -5539,7 +6293,10 @@ async def _do_user_task_locked(
                         "messageIntervalSecondsMax",
                     )
                     await _sleep_with_log(interval, "Delaying next browser message", account_name)
-                except (BrowserStageTimeout, BrowserResourceUnavailable, friend_chat_guard.FriendIdentityError):
+                except (BrowserStageTimeout, BrowserResourceUnavailable,
+                        identity_security.IdentitySecurityError,
+                        friend_chat_guard.FriendIdentityError) as exc:
+                    telemetry_error = getattr(exc, "category", None)
                     # No recovery browser probes after a wedged stage or an
                     # identity mismatch, and never continue to another target.
                     try:
@@ -5552,12 +6309,20 @@ async def _do_user_task_locked(
                         pass
                     raise
                 except Exception as exc:
+                    # A page error after Enter must not discard an explicit refusal.
+                    if telemetry_enter and im_observer_summary is not None and telemetry_summary is None:
+                        telemetry_summary = await _run_browser_stage(
+                            "read_observer", im_observer_summary(extra_wait_seconds=0))
+                        send_receipt = telemetry_summary.get("send_receipt") or {}
+                        rejection = _receipt_rejection(send_receipt)
+                        if rejection:
+                            exc = BrowserSendRejected("Server refused the message during dispatch", rejection)
                     sent_ok = False
                     detail = ""
                     # The legacy recovery heuristic does not have a pre-Enter
                     # time boundary or the SaaS model evidence. Keep its absence
                     # from promoting an unrelated bubble or bypassing the receipt.
-                    if message and not saas_editor_input:
+                    if message and not emoji_label and not saas_editor_input and not isinstance(exc, BrowserSendRejected):
                         sent_ok, detail = await _run_browser_stage("recover_evidence", detect_message_already_sent(
                             page,
                             chat_input,
@@ -5568,6 +6333,7 @@ async def _do_user_task_locked(
                         sent_ok,
                         exc,
                     ):
+                        telemetry_echo = True
                         logger.warning(
                             "Recovered send outcome for %s/%s after failure: %s",
                             account_name,
@@ -5598,10 +6364,12 @@ async def _do_user_task_locked(
                         continue
 
                     logger.exception("Send flow failed for %s/%s", account_name, target_name)
-                    await _run_browser_stage("debug_send_error", save_debug_artifacts(page, account_name, target_name, "send-error"))
+                    known_rejection = isinstance(exc, BrowserSendRejected)
+                    if not known_rejection:
+                        await _run_browser_stage("debug_send_error", save_debug_artifacts(page, account_name, target_name, "send-error"))
                     category = classify_browser_failure("send_flow", exc)
                     reason = str(exc)
-                    is_login_required, login_detail = await _page_has_login_required_prompt(page)
+                    is_login_required, login_detail = (False, '') if known_rejection else await _page_has_login_required_prompt(page)
                     if is_login_required:
                         category = "login_required"
                         reason = f"{reason}\n{login_detail}"
@@ -5610,7 +6378,17 @@ async def _do_user_task_locked(
                             account_name,
                             login_detail,
                         )
-                    if _is_stop_account_category(category):
+                    telemetry_error = category
+                    from core import unified_ledger
+                    if (user.get('_unified_ticket') and category == 'friend_identity_mismatch'
+                            and isinstance(exc, friend_chat_guard.FriendIdentityError)):
+                        # A specific verified target failed its pane/dispatch guard.
+                        # The target ledger preserves an existing unknown barrier.
+                        _persist_browser_send_failure(user, target_name, '', category, reason,
+                                                      datetime.now(timezone.utc).isoformat(timespec='seconds'))
+                        continue
+                    if (_is_stop_account_category(category) or
+                            (user.get('_unified_ticket') and unified_ledger.classify_account_fault(category))):
                         cookie_export_safe = False
                         affected_targets = [
                             target_name,
@@ -5635,6 +6413,9 @@ async def _do_user_task_locked(
                         server_receipt=send_receipt,
                         override_sent_unverified=isinstance(exc, BrowserSendRejected),
                     )
+                    if streak_state.platform_refusal(send_receipt) or streak_state.platform_8101_refusal(send_receipt):
+                        logger.warning("Platform refusal 8610/8101: stopping this account for the day")
+                        return
                     interval = _random_delay_seconds(
                         send_strategy,
                         "messageIntervalSecondsMin",
@@ -5642,11 +6423,65 @@ async def _do_user_task_locked(
                     )
                     await _sleep_with_log(interval, "Delaying next browser message after failure", account_name)
                 finally:
+                    if im_observer_summary is not None and telemetry_summary is None:
+                        # Always detach, including failures before Enter or before the normal read.
+                        telemetry_summary = await _run_browser_stage(
+                            'read_observer', im_observer_summary(extra_wait_seconds=0))
+                        send_receipt = telemetry_summary.get("send_receipt") or {}
+                        if telemetry_enter and (streak_state.platform_refusal(send_receipt) or streak_state.platform_8101_refusal(send_receipt)):
+                            # Preserve the original timeout/identity exception and stop the account.
+                            _persist_browser_send_failure(
+                                user, target_name, "", "send_rejected", "platform risk 8610",
+                                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                server_receipt=send_receipt, override_sent_unverified=True)
+                    if emoji_picker_open:
+                        try:
+                            await _run_browser_stage('emoji_close_picker', interactive_emoji.dismiss_picker(page),
+                                                     timeout_seconds=BROWSER_CLEANUP_TIMEOUT_SECONDS)
+                        except (PlaywrightError, BrowserStageTimeout):
+                            # Never overwrite the delivery verdict with a picker cleanup error.
+                            # Preserve any active exception (including cancellation) through finally.
+                            picker_cleanup_failed = True
+                            logger.warning('Native emoji picker did not close; ending browser session')
+                    if telemetry_key is not None:
+                        try:
+                            from core import recovery_queue
+                            # The resolver can migrate legacy keys; observe a copy only.
+                            target_ref = streak_state.resolve_target_ref(deepcopy(user), target_name)
+                            queue_row = (user.get(recovery_queue.KEY) or {}).get(target_ref) or {}
+                            rejection = _receipt_rejection(send_receipt) or {}
+                            send_attempt_telemetry.publish(
+                                logger, telemetry_key, user=user, target_ref=target_ref,
+                                session_token=telemetry_session, sequence=telemetry_sequence,
+                                kind=parse_chat_target(target_name)[0],
+                                trigger_mode=send_attempt_telemetry.trigger(
+                                    user, allow_retry, _current_run_mode(), queue_row.get("kind")),
+                                route=network_mode,
+                                slot=send_attempt_telemetry.template_slot(
+                                    current_message_config(), message,
+                                    holiday_active=send_attempt_telemetry.holiday_active(current_message_config())),
+                                enter_attempted=telemetry_enter, summary=telemetry_summary,
+                                receipt_strong=streak_state.receipt_is_strong(send_receipt),
+                                rejected_8610=(rejection.get("key") == "status_code" and str(rejection.get("value")) == "8610"),
+                                echo=telemetry_echo, error_category=telemetry_error,
+                                observed_at=telemetry_time,
+                                payload_kind='interactive_emoji' if emoji_label else 'text',
+                                message_length=len(message) if isinstance(message, str) else None,
+                                preflight=telemetry_preflight, postcheck=telemetry_postcheck,
+                                response_ms=telemetry_response_ms,
+                            )
+                        except Exception:
+                            # Monitoring must never change send or cleanup behavior.
+                            pass
                     if group_guard_required:
                         await _run_browser_stage(
                             "group_disarm", saas_group_guard.disarm(page),
                             timeout_seconds=BROWSER_CLEANUP_TIMEOUT_SECONDS)
-        except (BrowserStageTimeout, BrowserResourceUnavailable, friend_chat_guard.FriendIdentityError):
+            if picker_cleanup_failed:
+                return  # Do not mark unvisited targets as missing or switch chats.
+        except (BrowserStageTimeout, BrowserResourceUnavailable,
+                identity_security.IdentitySecurityError,
+                friend_chat_guard.FriendIdentityError):
             raise
         except Exception as exc:
             for group_error in group_scan_errors:
@@ -5665,6 +6500,7 @@ async def _do_user_task_locked(
             remaining_targets = [
                 target for target in targets
                 if target not in yielded_targets and target not in persisted_group_error_targets
+                and target not in failed_selection_targets
             ]
             attempted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
             category = classify_browser_failure("friend_list", exc)
@@ -5697,6 +6533,7 @@ async def _do_user_task_locked(
         missing_targets = [
             target for target in targets
             if target not in yielded_targets and target not in persisted_group_error_targets
+            and target not in failed_selection_targets
         ]
         if missing_targets:
             attempted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -5715,12 +6552,31 @@ async def _do_user_task_locked(
     except BrowserStageTimeout as exc:
         cookie_export_safe = False
         _record_browser_stage_failure(user, exc, targets)
+    except identity_security.IdentitySecurityError as exc:
+        cookie_export_safe = False
+        _persist_account_send_failure(
+            user,
+            exc.category,
+            str(exc),
+            datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            _browser_not_started_targets(user, targets),
+        )
     except friend_chat_guard.FriendIdentityError as exc:
         cookie_export_safe = False
         _persist_account_send_failure(user, exc.category, str(exc),
             datetime.now(timezone.utc).isoformat(timespec="seconds"),
             _browser_not_started_targets(user, targets))
     finally:
+        if identity_gate is not None:
+            try:
+                logger.info(
+                    "Identity security gate summary for %s: %s",
+                    account_name,
+                    json.dumps(identity_gate.snapshot(), ensure_ascii=True, sort_keys=True),
+                )
+                await identity_gate.close()
+            except Exception as exc:
+                logger.warning("Identity security gate cleanup failed: %s", type(exc).__name__)
         if action_gate is not None:
             try:
                 action_gate.close()
@@ -5766,13 +6622,41 @@ async def _do_user_task_locked(
 
 
 async def runTasks():
+    mode = ('reconcile' if os.getenv('SPARKFLOW_RECONCILE_ONLY') == '1' else
+            'scheduled_recovery' if os.getenv('SPARKFLOW_RECOVERY_PASS') == '1' else _current_run_mode())
+    status = 'failed'
+    counts, token = send_run_telemetry.begin_run()
+    scoped_plan = all(os.getenv(name) for name in (
+        'SPARKFLOW_PERSONAL_ACCOUNT_REF', 'SPARKFLOW_PERSONAL_USER_ID', 'SPARKFLOW_PERSONAL_CLAIM'))
+    progress_token = _PERSONAL_BATCH_PROGRESS.set({'blocked': False, 'attempted': False} if scoped_plan else None)
+    try:
+        status = await _run_tasks_impl()
+        return status
+    except asyncio.CancelledError:
+        status = 'cancelled'
+        raise
+    finally:
+        _PERSONAL_BATCH_PROGRESS.reset(progress_token)
+        send_run_telemetry.end_run(token)
+        send_run_telemetry.emit(logger, 'task_finished', mode=mode, status=status, counts=counts)
+
+
+async def _run_tasks_impl():
     global _ACTIVE_RUN_ID
     if send_pause.should_pause_sending():
         logger.info("Skipping task run: sending is temporarily paused")
         return "skipped_sending_paused"
     active_config = get_config(force_reload=True)
-    from core import recovery_queue, automatic_recovery
-    if recovery_queue.enabled(active_config) and _is_global_recovery_context():
+    bulk_mode = _manual_bulk_mode()
+    if bulk_mode and active_config.get('protocolDryRun'):
+        logger.info('Skipping manual browser batch: protocol dry-run mode is active')
+        return 'skipped_sending_paused'
+    from core import recovery_queue, automatic_recovery, unified_schedule
+    if unified_schedule.enabled() and (not _is_manual_run() or _is_fallback_run()
+                                       or os.getenv('SPARKFLOW_RECOVERY_PASS') == '1'
+                                       or os.getenv('SPARKFLOW_RECONCILE_ONLY') == '1'):
+        return 'skipped_unified_schedule_owns_automatic_dispatch'
+    if recovery_queue.enabled(active_config) and _is_global_recovery_context() and not unified_schedule.enabled():
         return await automatic_recovery.run(
             active_config, reconcile_only=os.getenv('SPARKFLOW_RECONCILE_ONLY') == '1',
             close=os.getenv('SPARKFLOW_RECOVERY_CLOSE') == '1')
@@ -5815,20 +6699,26 @@ async def runTasks():
             profile_key=os.getenv("SPARKFLOW_PERSONAL_USER_ID", ""),
             revision=os.getenv("SPARKFLOW_PERSONAL_REVISION", ""),
             claim=os.getenv("SPARKFLOW_PERSONAL_CLAIM", ""),
+            profile_account_ref=os.getenv('SPARKFLOW_PERSONAL_ACCOUNT_REF', ''),
         )
         runnable_groups = [(config, _prepare_active_users_for_run(config, accounts)) for config, accounts in groups]
         runnable_user_data = [user for _, accounts in runnable_groups for user in accounts]
         if not runnable_user_data:
-            run_status = "skipped_no_runnable_accounts"
+            run_status = _personal_batch_status() or 'skipped_no_runnable_accounts'
             return run_status
 
         for user in runnable_user_data:
             streak_state.reconcile_account(user, started_at)
 
         with task_run_lock():
+            protocol_used = False
             for group_config, group_accounts in runnable_groups:
-                protocol_user_data, browser_user_data = _split_sender_modes(group_config, group_accounts)
+                protocol_user_data, browser_user_data = ([], group_accounts) if bulk_mode else _split_sender_modes(group_config, group_accounts)
+                protocol_used = protocol_used or bool(protocol_user_data)
                 if protocol_user_data:
+                    # The protocol child may have dispatched even if it raises;
+                    # do not let a later browser block reopen the whole batch.
+                    _note_personal_batch(attempted=True)
                     try:
                         await run_protocol_tasks(group_config, protocol_user_data, build_message, run_id=run_id)
                     except Exception as exc:
@@ -5836,7 +6726,20 @@ async def runTasks():
                     fallback_users = _prepare_protocol_fallback_users(group_config, protocol_user_data)
                     if fallback_users:
                         await run_browser_tasks(group_config, fallback_users, fallback=True)
-                await run_browser_tasks(group_config, browser_user_data)
+                if bulk_mode:
+                    with streak_state.using_schedule_timezone(_schedule_timezone(group_config)):
+                        await run_browser_tasks(group_config, browser_user_data)
+                else:
+                    await run_browser_tasks(group_config, browser_user_data)
+            if (os.getenv('SPARKFLOW_PERSONAL_ACCOUNT_REF') and len(runnable_user_data) == 1
+                    and not protocol_used and send_run_telemetry.observed('account_deferred') == 1
+                    and not (_PERSONAL_BATCH_PROGRESS.get() or {}).get('attempted')
+                    and _personal_batch_status() is None):
+                # Admission contention happened before any request. Keep this
+                # account's batch due, using the same retry path as a busy lock.
+                run_status = 'skipped_task_in_progress'
+            else:
+                run_status = _personal_batch_status() or run_status
     except TaskRunAlreadyInProgress:
         run_status = "skipped_task_in_progress"
         logger.warning("Skipping task run because another task run is already in progress")
@@ -5863,6 +6766,7 @@ async def runTasks():
                     send_window=_normalize_send_window(active_config),
                     manual_run=_is_manual_run(),
                     fallback_run=_is_fallback_run(),
+                    **({'legacy_summary': False} if personal_streak.unified_schedule_enabled() else {}),
                 )
             except Exception as exc:
                 logger.warning("run notification hook failed: %s", type(exc).__name__)

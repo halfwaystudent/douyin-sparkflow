@@ -74,3 +74,29 @@
     }
   });
 })();
+
+// A click or tap on content that cannot take focus drops focus from a field. Chrome and
+// Firefox already do this; Safari and touch browsers keep the field focused, so its focus
+// ring would otherwise stay on screen until the next reload.
+(() => {
+  const focusable = "input, textarea, select, button, a[href], summary, label, [tabindex], [contenteditable]";
+  document.addEventListener("pointerdown", (event) => {
+    const active = document.activeElement;
+    if (!active || !active.matches("input:not([type=checkbox]):not([type=radio]), textarea, select")) return;
+    if (event.target instanceof Element && event.target.closest(focusable)) return;
+    active.blur();
+  }, true);
+})();
+
+// Focus rings belong to keyboard users. Record the last input in data-focus-mode so the
+// stylesheet can drop :focus-visible rings after a pointer or touch interaction; iOS
+// Safari otherwise paints a ring on script-focused elements that never goes away.
+(() => {
+  const root = document.documentElement;
+  const set = (mode) => { if (root.dataset.focusMode !== mode) root.dataset.focusMode = mode; };
+  document.addEventListener("keydown", (event) => {
+    if (!["Shift", "Control", "Alt", "Meta"].includes(event.key)) set("keyboard");
+  }, true);
+  document.addEventListener("pointerdown", () => set("pointer"), true);
+  set("pointer");
+})();

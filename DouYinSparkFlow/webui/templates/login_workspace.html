@@ -2,201 +2,137 @@
 
 {% block nav_key %}login_workspace{% endblock %}
 {% block page_key %}login-workspace{% endblock %}
-{% block title %}登录抖音账号{% endblock %}
-
-{% block eyebrow %}<span class="pill" id="login-desktop-runtime-state">待检查</span>{% endblock %}
-{% block page_title %}{% if relogin_account %}重新登录「{{ relogin_account.username }}」{% else %}登录抖音账号{% endif %}{% endblock %}
-{% block page_sub %}<p class="page-sub" id="login-desktop-status-text">正在检查登录工作区状态…</p>{% endblock %}
-
+{% block body_class %}{% endblock %}
+{% block title %}登录工作区{% endblock %}
+{% block crumb_title %}登录工作区{% endblock %}
+{% block page_title %}登录工作区{% endblock %}
+{% block page_sub %}<p class="page-sub">{% if relogin_account %}正在为「{{ relogin_account.username }}」重新登录。{% else %}扫码登录抖音并保存会话。{% endif %}同一时间只允许一个人占用工作区。</p>{% endblock %}
 {% block topbar_actions %}
-{% if relogin_account %}
-<button class="button button-primary login-desktop-open" type="button" data-relogin-unique-id="{{ relogin_account.unique_id }}" data-relogin-account-ref="{{ relogin_account.account_ref }}" data-login-generation="{{ relogin_account.login_generation|default('') }}" data-account-name="{{ relogin_account.username }}">
-  <i data-lucide="scan-qr-code"></i><span>打开登录工作区</span>
-</button>
-<button class="button button-soft login-desktop-save" type="button" data-relogin-unique-id="{{ relogin_account.unique_id }}" data-relogin-account-ref="{{ relogin_account.account_ref }}" data-login-generation="{{ relogin_account.login_generation|default('') }}" data-account-name="{{ relogin_account.username }}">
-  <i data-lucide="save"></i><span>保存登录态</span>
-</button>
-{% else %}
-<button class="button button-primary login-desktop-open" type="button" data-login-mode="add">
-  <i data-lucide="user-plus"></i><span>添加新账号</span>
-</button>
-<button class="button button-soft login-desktop-save" type="button" data-relogin-unique-id="" data-login-mode="add">
-  <i data-lucide="save"></i><span>保存新账号</span>
-</button>
-{% endif %}
+<span class="pill" id="login-desktop-runtime-state">待检查</span>
 {% endblock %}
 
 {% block content %}
-{% if relogin_account %}
-<div class="relogin-banner">
-  <i data-lucide="refresh-ccw"></i>
-  <p>这次登录会覆盖账号 <b>{{ relogin_account.username }}</b> 的登录态，目标好友和发送记录都会保留。</p>
-  <a href="/login-workspace">改为添加新账号</a>
-</div>
-{% endif %}
-
-<section class="card form-stack" data-binding-result hidden aria-live="polite" aria-atomic="true">
-  <h2 data-binding-result-title>绑定结果</h2>
-  <p data-binding-result-message></p>
+<section class="v4-card" data-binding-result hidden aria-live="polite" aria-atomic="true" style="margin-bottom:18px">
+  <h2 data-binding-result-title style="margin:0 0 6px;font-size:18px">绑定结果</h2>
+  <p data-binding-result-message style="margin:0;color:var(--v3-label-2);font-size:13.5px;line-height:1.5"></p>
   <p class="notice-inline" data-save-check-status role="status" hidden></p>
-  <div class="form-actions">
+  <div class="form-actions" style="margin-top:12px">
     <button class="button button-primary" type="button" data-recheck-login-save hidden>重新检查保存结果</button>
     <a class="button button-primary" href="/accounts" data-binding-next>查看账号</a>
-    <a class="button button-quiet" href="/preferences/streak" data-binding-preferences>设置我的时间和内容</a>
+    <a class="button button-quiet" data-binding-preferences hidden>设置这个账号的时间和内容</a>
   </div>
 </section>
 
-<section
-  id="interactive-login-section"
-  class="login-layout"
->
-  <div
-    id="login-desktop-controls"
-    class="stack"
-    data-public-url="{{ login_desktop_public_url }}"
-    data-display-mode="{{ login_desktop_display_mode }}"
-    data-csrf-token="{{ csrf_token }}"
-    data-setup-in-progress="{{ '1' if request.session.get('setup_in_progress') else '0' }}"
-  >
-    <div class="card qr-card">
-      <h3 class="card-title"><i data-lucide="smartphone"></i>用抖音 App 扫码</h3>
-      <div class="qr-frame">
-        <img class="login-qr-image" data-login-qr alt="抖音登录二维码" hidden>
-        <div class="qr-placeholder"><i data-lucide="qr-code"></i><span>点“{% if relogin_account %}打开登录工作区{% else %}添加新账号{% endif %}”后，二维码会显示在这里</span></div>
-      </div>
-      <p class="muted compact" data-login-qr-status>二维码会在登录工作区分配给你之后自动出现。</p>
-      <div class="form-actions" style="justify-content: center">
-        <button class="button button-quiet button-sm" type="button" data-refresh-login-qr>
-          <i data-lucide="refresh-cw"></i><span>刷新二维码</span>
-        </button>
-        <button class="button button-quiet button-sm" type="button" data-recover-login-workspace hidden>
-          <i data-lucide="rotate-cw"></i><span>重新检查工作区</span>
-        </button>
-        <a class="button button-ghost button-sm" data-open-login-qr hidden target="_blank" rel="noopener noreferrer">
-          <i data-lucide="maximize-2"></i><span>单独打开</span>
-        </a>
-      </div>
-    </div>
+{% macro target() -%}
+{% if relogin_account %}data-relogin-unique-id="{{ relogin_account.unique_id }}" data-relogin-account-ref="{{ relogin_account.account_ref }}" data-login-generation="{{ relogin_account.login_generation|default('') }}"{% else %}data-login-mode="add"{% endif %}
+{%- endmacro %}
 
-    <div class="card">
-      <h3 class="card-title"><i data-lucide="list-ordered"></i>怎么登录</h3>
-      <p class="notice-inline" data-login-progress role="status" aria-live="polite">第 1 步：申请登录工作区。</p>
-      <ol class="step-list">
-        <li data-login-step="1" aria-current="step">点“{% if relogin_account %}打开登录工作区{% else %}添加新账号{% endif %}”，排到你后会自动显示二维码。</li>
-        <li data-login-step="2">用抖音 App 扫二维码；遇到验证码、短信码或密码输入，打开“登录窗口”手动完成。</li>
-        <li data-login-step="3">登录成功后点“{% if relogin_account %}保存登录态{% else %}保存新账号{% endif %}”，核对身份后再继续设置。</li>
-      </ol>
-      <p class="muted compact" style="margin-top: 12px">请保留本页。切换到抖音 App 扫码后及时返回；后台超过 2 分钟会释放工作区，离开页面也会取消排队。保存进行中请勿关闭页面。</p>
-      <div class="form-actions" style="margin-top: 16px">
-        <button
-          class="button button-ghost button-sm login-desktop-close"
-          type="button"
-          data-confirm-title="关闭登录界面"
-          data-confirm="当前未保存的登录过程会被关闭，登录界面会恢复初始状态。确认继续吗？"
-          data-confirm-accept="确认关闭"
-        >
-          <i data-lucide="x-circle"></i><span>关闭登录界面</span>
-        </button>
-        {% if is_admin %}<button class="button button-ghost button-sm" type="button" data-copy-login-url>
-          <i data-lucide="copy"></i><span>复制地址</span>
-        </button>{% endif %}
-        {% if is_admin %}
-        <button
-          class="button button-danger button-sm login-desktop-reset"
-          type="button"
-          data-confirm-title="强制重置登录工作区"
-          data-confirm="会清理当前登录环境并切换队列中的下一位用户。确认继续吗？"
-          data-confirm-accept="确认重置"
-        >
-          <i data-lucide="rotate-ccw"></i><span>强制重置</span>
-        </button>
-        {% endif %}
-      </div>
-    </div>
-
-    <details class="fold" data-cookie-login>
-      <summary>
-        <span class="account-ident">
-          <span class="account-avatar"><i data-lucide="key-round"></i></span>
-          <span class="account-name"><strong>用 Cookie 登录</strong><small>不想扫码时，粘贴已登录浏览器导出的 Cookie</small></span>
-        </span>
-        <i class="fold-chevron" data-lucide="chevron-down"></i>
-      </summary>
-      <div class="fold-body">
-        <p class="muted compact">
-          在已登录的抖音页面打开 Cookie-Editor，选择 JSON 或 Header 导出，再粘贴到下方。这里也支持单个 <code>name=value</code>，不接收 Netscape 文本。验证通过后才保存账号。
-        </p>
-        <label class="field">
-          <span>显示名（可选）</span>
-          <input type="text" data-cookie-display-name placeholder="留空时优先使用读到的抖音昵称">
-          <small>如果只核实了账号身份、没读到昵称，已有账号保留原显示名；新账号可稍后在账号页改名。</small>
-        </label>
-        <label class="field">
-          <span>Cookie 内容</span>
-          <textarea data-cookie-input rows="4" placeholder="sessionid=...; sid_guard=... 或 [{&quot;name&quot;:&quot;sessionid&quot;,&quot;value&quot;:&quot;...&quot;}]"></textarea>
-        </label>
-        <label class="check">
-          <input type="checkbox" data-cookie-relogin-mode {% if relogin_account %}checked{% endif %}>
-          <span>覆盖指定账号的登录态（不勾选则自动匹配或新建）</span>
-        </label>
-        <label class="field" data-cookie-relogin-row {% if not relogin_account %}hidden{% endif %}>
-          <span>要覆盖的账号</span>
-          <select data-cookie-relogin-select>
-            {% for account in accounts %}
-            <option value="{{ account.account_ref }}" data-unique-id="{{ account.unique_id }}" data-login-generation="{{ account.login_generation|default('') }}" {% if relogin_account and account.account_ref == relogin_account.account_ref %}selected{% endif %}>{{ account.username }}{% if account.unique_id %}（{{ account.unique_id }}）{% endif %}</option>
-            {% endfor %}
-          </select>
-        </label>
-        <div class="form-actions">
-          <button class="button button-soft" type="button" data-cookie-login-submit>
-            <i data-lucide="shield-check"></i><span>验证并保存</span>
-          </button>
-          <p class="muted compact" data-cookie-login-status>粘贴 Cookie 后点击“验证并保存”。</p>
+<section id="interactive-login-section" data-v4-login aria-label="登录工作区">
+  <div id="login-desktop-controls" class="v4-login-grid"
+       data-manual-port="{{ manual_port|default(0) }}"
+       data-csrf-token="{{ csrf_token }}"
+       data-setup-in-progress="{{ '1' if request.session.get('setup_in_progress') else '0' }}">
+    <div style="min-width:0">
+      <section class="v4-card v4-card-lg" style="display:grid;gap:16px">
+        <div class="v4-seg" role="tablist" aria-label="登录方式">
+          <button type="button" role="tab" data-login-mode-tab="qr" aria-selected="true">扫码登录</button>
+          <button type="button" role="tab" data-login-mode-tab="screen" aria-selected="false">完整画面（可点按）</button>
         </div>
-      </div>
-    </details>
-  </div>
 
-  {% if is_admin %}
-  <div class="desktop-frame-wrap">
-    <div class="native-login-panel" data-native-login hidden>
-      <i data-lucide="monitor-up"></i>
-      <strong>本机登录浏览器已启动</strong>
-      <p class="muted compact">请在本机弹出的 Chromium 窗口里完成扫码，完成后回到这里点“保存”。</p>
-      <button class="button button-primary" type="button" data-focus-native-browser>
-        <i data-lucide="focus"></i><span>显示登录浏览器</span>
-      </button>
+        <div data-pane="qr">
+          <div class="v4-screen-frame">
+            <span class="v4-frame-label">Chromium · creator.douyin.com</span>
+            <div class="v4-frame-idle" data-when-inactive>
+              <div class="v4-frame-idle-ic"><i data-lucide="qr-code"></i></div>
+              <h3>准备一个干净的登录环境</h3>
+              <p>启动独立 Chromium 登录环境后，在这里直接扫码或切换完整画面操作。全程约 1–2 分钟。</p>
+              <button type="button" class="button button-primary button-lg" data-inline-start {{ target() }}><span>启动登录浏览器</span></button>
+            </div>
+            <div class="v4-douyin-card" data-when-active hidden>
+              <h4>抖音扫码登录</h4>
+              <div class="v4-qr-box">
+                <img data-qr-img alt="抖音登录二维码" hidden draggable="false">
+                <div class="v4-qr-placeholder" data-qr-status>正在读取二维码…</div>
+              </div>
+              <small>打开抖音 App「扫一扫」扫码确认</small>
+            </div>
+          </div>
+        </div>
+
+        <div data-pane="screen" hidden>
+          <details class="login-interaction v4-interaction" data-login-interaction open>
+            <summary>登录画面</summary>
+            <div class="interaction-body v4-interaction-body">
+              <p data-interaction-status class="v4-interaction-status" role="status">正在等待登录窗口显示…</p>
+              <div class="v4-interaction-tools">
+                <span style="font-size:11.5px;color:var(--v3-label-2)">大画面实时预览 · 点击画面即可点按</span>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button type="button" class="button button-quiet button-sm" data-browser-zoom aria-pressed="false" disabled>放大画面</button>
+                  <button type="button" class="button button-quiet button-sm" data-browser-pan aria-pressed="false" hidden>移动画面</button>
+                  <button type="button" class="button button-quiet button-sm" data-interaction-refresh>立即刷新</button>
+                </div>
+              </div>
+              <div class="interaction-viewport">
+                <img data-interaction-image alt="当前会话的抖音登录页面" width="1600" height="1000" hidden draggable="false">
+              </div>
+              <input type="password" data-interaction-keyboard placeholder="先点击画面中的输入框，再直接用键盘打字" aria-label="抖音登录页键盘" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="1024" disabled>
+            </div>
+          </details>
+        </div>
+
+        <div class="v4-qr-actions">
+          <span class="v4-qr-hint" data-v4-hint>先启动登录浏览器，即可扫码或手动操作</span>
+          <div style="display:flex;gap:10px;flex-wrap:wrap">
+            <button type="button" class="button button-quiet" data-v4-refresh disabled><i data-lucide="refresh-cw"></i><span>刷新二维码</span></button>
+            <button class="button button-soft login-desktop-save" type="button" {{ target() }} hidden>
+              <i data-lucide="save"></i><span>{% if relogin_account %}保存登录态{% else %}保存新账号{% endif %}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="v4-login-entry-bar" data-login-entry>
+          <p>需要密码、短信或复杂滑块验证时，可打开全屏手动窗口。完成验证并返回后，在这里点击「保存新账号」。</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button class="button button-quiet login-desktop-open" type="button" {{ target() }} data-browser-open>
+              <i data-lucide="monitor-up"></i><span>打开全屏手动窗口</span>
+            </button>
+          </div>
+        </div>
+        <p class="notice-inline" id="login-desktop-status-text" role="status" style="margin:0">正在检查登录工作区…</p>
+      </section>
     </div>
-    <iframe
-      class="desktop-frame"
-      data-login-frame
-      data-src="{{ login_desktop_public_url }}"
-      title="交互式登录浏览器"
-    ></iframe>
+
+    <div class="v4-lease-col">
+      <section class="v4-card">
+        <div class="v4-card-head" style="margin-bottom:10px">
+          <h3>工作区租约</h3>
+          <span class="pill" data-lease-pill>待检查</span>
+        </div>
+        <div class="v4-kv">
+          <div class="v4-kv-row"><span>当前持有者</span><b>你（{{ current_user }}）</b></div>
+          <div class="v4-kv-row"><span>目标账号</span><b>{% if relogin_account %}{{ relogin_account.username }}（重新登录）{% else %}新账号（未保存）{% endif %}</b></div>
+          <div class="v4-kv-row"><span>手动登录端口</span><b class="num" data-port-label>{% if manual_port %}HTTPS :{{ manual_port }}{% else %}与控制台同端口{% endif %}</b></div>
+        </div>
+        <div style="display:grid;gap:10px;margin-top:16px">
+          <button type="button" class="button button-soft button-lg" data-v4-open-8789 style="width:100%">{{ '在受限端口打开手动操作页 ↗' if manual_port else '打开手动操作页（独立窗口）↗' }}</button>
+          <button class="button button-quiet login-desktop-close" hidden type="button"
+                  data-confirm-title="放弃本次登录" data-confirm="未保存的登录进度将丢失。确定退出吗？" data-confirm-accept="放弃登录" style="width:100%">关闭并释放工作区</button>
+          <button class="button button-quiet button-sm" data-recover-login-workspace hidden type="button" style="width:100%">重新检查工作区</button>
+          {% if is_admin %}<button class="button button-danger button-sm login-desktop-reset" hidden type="button"
+                  data-confirm-title="强制重置登录工作区" data-confirm="重置将关闭当前登录窗口并清空排队。确定继续吗？" data-confirm-accept="确认重置" style="width:100%">强制重置工作区</button>{% endif %}
+        </div>
+        <p style="margin:12px 0 0;font-size:12px;color:var(--v3-label-2);line-height:1.55">8789 端口仅开放看画面、点按和心跳接口，不开放控制台其他功能。</p>
+      </section>
+
+      <section class="v4-card">
+        <h3 style="margin:0 0 10px;font-size:15px">安全与保存说明</h3>
+        <div style="display:grid;gap:10px;font-size:12.5px;color:var(--v3-label-2);line-height:1.55">
+          <div><b style="color:var(--v3-label);font-weight:600">1. 扫码或验证</b><br>手机扫码后仍需在下方确认登录；滑块可直接在「完整画面」里拖动。</div>
+          <div><b style="color:var(--v3-label);font-weight:600">2. 手动保存</b><br>识别到已登录后会出现「保存新账号」按钮，核对后再保存。</div>
+          <div><b style="color:var(--v3-label);font-weight:600">3. 租约保护</b><br>输入内容经服务器转发，请仅在信任此服务器时使用；离开页面约 2 分钟会自动释放。</div>
+        </div>
+      </section>
+    </div>
   </div>
-  {% else %}
-  <details class="card login-interaction" data-login-interaction>
-    <summary>登录窗口 · 验证码 / 密码</summary>
-    <p class="muted compact" data-interaction-status role="status" aria-live="polite">申请工作区后，可以在这里完成手动验证。画面显示后再操作。</p>
-    <div class="form-actions">
-      <button class="button button-quiet button-sm" type="button" data-interaction-expand aria-expanded="false">放大窗口</button>
-      <button class="button button-quiet button-sm" type="button" data-interaction-refresh>更新画面</button>
-    </div>
-    <div class="interaction-viewport">
-      <img data-interaction-image alt="当前会话的抖音登录页面" width="1600" height="1000" hidden draggable="false">
-    </div>
-    <label class="field"><span>输入到已选中的登录输入框</span>
-      <input type="password" data-interaction-text autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="1024" enterkeyhint="send" placeholder="先点击上方窗口中的输入框" disabled>
-    </label>
-    <div class="form-actions">
-      <button class="button button-primary button-sm" type="button" data-interaction-send disabled>输入</button>
-      <button class="button button-quiet button-sm" type="button" data-interaction-key="Control+A" disabled>全选</button>
-      <button class="button button-quiet button-sm" type="button" data-interaction-key="Backspace" disabled>退格</button>
-      <button class="button button-quiet button-sm" type="button" data-interaction-key="Enter" disabled>确认</button>
-    </div>
-    <p class="muted compact">输入完成后会清空下方输入栏。登录成功后，回到页面顶部保存账号。</p>
-  </details>
-  {% endif %}
 </section>
-<script defer src="{{ asset_url('login-interaction.js') }}"></script>
 {% endblock %}

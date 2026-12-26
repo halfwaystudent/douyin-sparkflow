@@ -95,6 +95,31 @@ def test_persistent_launcher_prepares_the_selected_engine_before_playwright_star
     assert options["viewport"] == {"width": 1600, "height": 1000}
 
 
+def test_persistent_launcher_applies_read_only_context_options_before_launch(monkeypatch, tmp_path):
+    from core import browser
+
+    events = []
+    playwright = _Playwright(events)
+    monkeypatch.setattr(browser, "resolve_browser_engine", lambda _profile: _Selection())
+    monkeypatch.setattr(browser, "prepare_profile_engine", lambda profile_dir, _selection: profile_dir.mkdir(parents=True))
+    monkeypatch.setattr(browser, "async_playwright", lambda: _Starter(playwright, events))
+
+    asyncio.run(
+        browser.get_persistent_browser_context(
+            "uid-readonly",
+            root=str(tmp_path),
+            service_workers="block",
+            accept_downloads=False,
+            offline=True,
+        )
+    )
+
+    options = playwright.chromium.launch_persistent_context.await_args.kwargs
+    assert options["service_workers"] == "block"
+    assert options["accept_downloads"] is False
+    assert options["offline"] is True
+
+
 def test_network_preflight_propagates_the_known_account_profile_to_its_launcher(monkeypatch):
     from core import browser
 

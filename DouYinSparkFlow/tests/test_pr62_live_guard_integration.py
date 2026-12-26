@@ -71,7 +71,7 @@ class PR62LiveGuardIntegrationTests(unittest.TestCase):
 
         dispatch = function_source(tasks_tree, tasks_text, "_dispatch_browser_enter_if_current")
         self.assertLess(
-            dispatch.index("_browser_login_generation_current(user)"),
+            dispatch.index("_browser_dispatch_is_current(user, target_name)"),
             dispatch.index('chat_input.press("Enter")'),
         )
         collector = function_source(identity_tree, identity_text, "attach")
@@ -84,11 +84,9 @@ class PR62LiveGuardIntegrationTests(unittest.TestCase):
         tree = ast.parse(tasks_text)
         dispatch = function_source(tree, tasks_text, "_dispatch_browser_enter_if_current")
         from types import SimpleNamespace
-        namespace = {
-            "_browser_login_generation_current": lambda user: user["current"],
-            "send_pause": SimpleNamespace(should_pause_sending=lambda: False),
-            "personal_streak": SimpleNamespace(authorized=lambda user: True, within_send_window=lambda user: True),
-        }
+        async def dispatch_is_current(user, target):
+            return user["current"] and target == "target"
+        namespace = {"_browser_dispatch_is_current": dispatch_is_current}
         exec(compile(dispatch, "<dispatch-copy>", "exec"), namespace)
 
         class Input:
@@ -99,9 +97,9 @@ class PR62LiveGuardIntegrationTests(unittest.TestCase):
                 self.presses.append(key)
 
         stale, current = Input(), Input()
-        self.assertFalse(asyncio.run(namespace["_dispatch_browser_enter_if_current"]({"current": False}, stale)))
+        self.assertFalse(asyncio.run(namespace["_dispatch_browser_enter_if_current"]({"current": False}, stale, "target")))
         self.assertEqual([], stale.presses)
-        self.assertTrue(asyncio.run(namespace["_dispatch_browser_enter_if_current"]({"current": True}, current)))
+        self.assertTrue(asyncio.run(namespace["_dispatch_browser_enter_if_current"]({"current": True}, current, "target")))
         self.assertEqual(["Enter"], current.presses)
 
 

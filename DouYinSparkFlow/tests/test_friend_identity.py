@@ -955,6 +955,12 @@ class WebFriendRefreshUidTests(unittest.TestCase):
         page = _FakePage()
 
         class Context:
+            async def route(self, pattern, handler):
+                pass
+
+            async def route_web_socket(self, pattern, handler):
+                pass
+
             def set_default_navigation_timeout(self, value):
                 pass
 
@@ -962,12 +968,6 @@ class WebFriendRefreshUidTests(unittest.TestCase):
                 pass
 
             async def add_cookies(self, cookies):
-                pass
-
-            async def route(self, *args, **kwargs):
-                pass
-
-            async def route_web_socket(self, *args, **kwargs):
                 pass
 
             async def new_page(self):

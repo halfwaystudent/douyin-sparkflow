@@ -28,6 +28,13 @@ if [ "$cd_rc" -ne 0 ]; then
     exit "$cd_rc"
 fi
 
+if [ "${1:-}" = "--unified-scheduler" ]; then
+    # The new automatic route always proves the bound recipient; do not depend
+    # on a legacy marker being present on a fresh installation.
+    export SPARKFLOW_FRIEND_GUARD=on
+    exec python -c 'import asyncio; from core.unified_schedule import run; asyncio.run(run())'
+fi
+
 python main.py --doTask
 task_rc=$?
 echo "[AUTO_TRIGGER] $(date -Iseconds) ${trigger_label} exit rc=${task_rc}"

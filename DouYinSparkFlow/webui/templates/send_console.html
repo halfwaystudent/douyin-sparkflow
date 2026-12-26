@@ -4,6 +4,16 @@
 {% block page_key %}send-console{% endblock %}
 {% block title %}发送明细{% endblock %}
 
+{% macro recovery_line(item) %}
+  {% if item.recovery and item.recovery.message %}
+  <div class="target-skip muted compact" data-recovery-state="{{ item.recovery.state }}"{% if item.recovery.nextAttemptAt %} title="{{ item.recovery.nextAttemptAt }}"{% endif %}>{{ item.recovery.message }}</div>
+  {% endif %}
+{% endmacro %}
+
+{% macro unknown_delivery_ack() %}
+  <label class="target-retry-ack"><input type="checkbox" name="acknowledge_unknown_delivery" value="yes" required><span>我已核对聊天记录，了解重试可能重复发送。</span></label>
+{% endmacro %}
+
 {% block eyebrow %}
 <span>{{ ops.send_console.nowDisplay or "" }}</span>
 <span class="live" data-overview-live-state>实时</span>
@@ -13,11 +23,14 @@
 
 {% block topbar_actions %}
 {% set top_summary = ops.send_console.summary %}
+{% set unified = ops.send_console.unified %}
+{% set failed_count = top_summary.manual_failed_targets if unified else top_summary.today_attention_targets %}
+{% set unsent_count = top_summary.manual_unsent_targets if unified else top_summary.today_pending_targets + top_summary.today_unprocessed_targets %}
 <form
   method="post"
   action="/ops/run-failed"
   data-confirm-title="补发异常目标"
-  data-confirm="将重试可重发的异常目标；结果显示不明的不会自动重发。"
+  data-confirm="{{ '将尝试一次明确失败或被平台拒收的目标。不包含结果待核对或已获平台正向回执的目标。' if unified else '将按当前批量补发规则处理符合条件的异常目标。结果未核验时，请先查看聊天记录。' }}"
   data-confirm-accept="开始补发"
   data-confirm-tone="primary"
 >
@@ -25,17 +38,17 @@
   <button
     class="button button-quiet"
     type="submit"
-    data-action-count-source="attention"
-    {% if ops.task_lock.running or top_summary.today_attention_targets == 0 %}disabled{% endif %}
+    data-action-count-source="{{ 'manualFailed' if unified else 'attention' }}"
+    {% if ops.task_lock.running or failed_count == 0 %}disabled{% endif %}
   >
-    <i data-lucide="rotate-ccw"></i><span>补发异常</span><b class="count-badge" data-action-count>{{ top_summary.today_attention_targets }}</b>
+    <i data-lucide="rotate-ccw"></i><span>补发异常</span><b class="count-badge" data-action-count>{{ failed_count }}</b>
   </button>
 </form>
 <form
   method="post"
   action="/ops/run-unsent"
   data-confirm-title="补发今日待发送目标"
-  data-confirm="将立即补发尚未强确认且仍可重试的 {{ top_summary.today_pending_targets + top_summary.today_unprocessed_targets }} 个目标。"
+  data-confirm="{{ '直接发送尚未提交的待发送目标，不用等随机排程。不会混入拒收、待核对或已发目标。' if unified else '将立即补发尚未强确认且仍可重试的目标。' }}"
   data-confirm-accept="开始补发"
   data-confirm-tone="primary"
 >
@@ -43,10 +56,10 @@
   <button
     class="button button-primary"
     type="submit"
-    data-action-count-source="pending"
-    {% if ops.task_lock.running or (top_summary.today_pending_targets + top_summary.today_unprocessed_targets) == 0 %}disabled{% endif %}
+    data-action-count-source="{{ 'manualUnsent' if unified else 'pending' }}"
+    {% if ops.task_lock.running or unsent_count == 0 %}disabled{% endif %}
   >
-    <i data-lucide="send"></i><span>补发待发送</span><b class="count-badge" data-action-count>{{ top_summary.today_pending_targets + top_summary.today_unprocessed_targets }}</b>
+    <i data-lucide="send"></i><span>发送待发送</span><b class="count-badge" data-action-count>{{ unsent_count }}</b>
   </button>
 </form>
 {% endblock %}
@@ -81,31 +94,34 @@
 
   <section class="metric-grid" aria-label="发送状态汇总">
     <article class="metric-card info">
-      <div class="metric-label">总目标</div>
+      <div class="metric-label"><i data-lucide="users" aria-hidden="true"></i>总目标</div>
       <div class="metric-value" data-overview-value="total">{{ summary.total_targets }}</div>
       <div class="metric-help">{{ summary.enabled_accounts }} 个账号</div>
     </article>
     <article class="metric-card success">
-      <div class="metric-label">已确认发送</div>
+      <div class="metric-label"><i data-lucide="badge-check" aria-hidden="true"></i>有发送证据</div>
       <div class="metric-value" data-overview-value="sentTotal">{{ summary.today_confirmed_targets + summary.today_page_echo_targets + summary.today_receipt_only_targets }}</div>
-      <div class="metric-help">强确认 <b data-overview-value="confirmed">{{ summary.today_confirmed_targets }}</b> · 弱证据 <b data-overview-value="weakSent">{{ summary.today_page_echo_targets + summary.today_receipt_only_targets }}</b></div>
+      <div class="metric-help">强确认 <b data-overview-value="confirmed">{{ summary.today_confirmed_targets }}</b> · 仅回显／仅回执 <b data-overview-value="weakSent">{{ summary.today_page_echo_targets + summary.today_receipt_only_targets }}</b></div>
     </article>
     <article class="metric-card danger">
-      <div class="metric-label">需处理</div>
+      <div class="metric-label"><i data-lucide="triangle-alert" aria-hidden="true"></i>需处理</div>
       <div class="metric-value" data-overview-value="attention">{{ summary.today_attention_targets }}</div>
       <div class="metric-help">待核验、失败和账号阻断</div>
     </article>
     <article class="metric-card warning">
-      <div class="metric-label">待发送</div>
+      <div class="metric-label"><i data-lucide="clock-3" aria-hidden="true"></i>待发送</div>
       <div class="metric-value" data-overview-value="pending">
         {{ summary.today_pending_targets + summary.today_unprocessed_targets }}
       </div>
       <div class="metric-help">等待调度</div>
     </article>
   </section>
+  {% if send_console.unified and summary.manual_review_targets %}
+  <p class="notice-inline">有 {{ summary.manual_review_targets }} 个目标结果待核对，不计入批量补发。核对聊天记录后，可单独重试。</p>
+  {% endif %}
   <details class="explainer">
     <summary>「强确认 / 弱证据 / 待核验」是什么意思？</summary>
-    <p><b>强确认</b>＝服务端回执且页面有回显，最可靠；<b>弱证据</b>＝只有回显或只有回执，大概率已发出但没拿到服务端确认；<b>待核验</b>＝发送被中断或结果未知，建议重发确认。</p>
+    <p><b>强确认</b>＝获得当前发送通道所需的强证据，或续火花已核验；<b>仅回显</b>＝页面显示消息但缺少服务端回执；<b>仅回执</b>＝服务端已接受，但页面未见新气泡；<b>明确拒绝</b>＝服务端返回拒绝；<b>待核验</b>＝是否送达未知，请先查聊天记录，避免重复发送。</p>
   </details>
 
   <section>
@@ -162,7 +178,8 @@
             <span class="status-chip success">已确认 <b data-account-confirmed>{{ success_count }}</b></span>
             {% if exception_count %}<span class="status-chip danger">需处理 <b data-account-attention>{{ exception_count }}</b></span>{% endif %}
             {% if waiting_targets|length %}<span class="status-chip warning">待发送 <b data-account-pending>{{ waiting_targets|length }}</b></span>{% endif %}
-            {% if account.account_paused %}<span class="status-chip danger">账号暂停</span>{% endif %}
+            {% if account.platform_risk %}<span class="status-chip danger">平台风控（8610）· 今日暂停</span>
+            {% elif account.account_paused %}<span class="status-chip danger">账号暂停</span>{% endif %}
             {% if account.login_verification_state == "verifying" %}<span class="status-chip">登录态验证中</span>
             {% elif account.login_verification_state == "unverified" %}<span class="status-chip warning">登录态未能验证</span>{% endif %}
             {% if account.identity_state == "conflict" %}<span class="status-chip danger" title="{{ account.identity_hint }}">{{ account.identity_label }}</span>
@@ -177,12 +194,31 @@
             {% for warning in account.warnings %}<div>{{ warning.message }}</div>{% endfor %}
           </div>
           {% endif %}
+          {% if account.historical_orphan_count %}
+          <p class="muted compact">历史记录 · 已移除目标：{{ account.historical_orphan_count }} 条。不计入今日异常。</p>
+          {% endif %}
 
-          {% if account.account_failure %}
-          <div class="danger-box">
-            <strong>账号级异常：{{ account.account_failure.category or "-" }}</strong>
-            <div>今日尝试 {{ account.account_failure.attemptCount or 0 }}/{{ account.account_failure_pause_after }} · {{ account.account_failure.reason or "-" }}</div>
-          </div>
+          {% if account.schedule_window or account.schedule_close %}
+          <section class="account-send-window" aria-label="账号发送计划">
+            {% if account.schedule_window %}<div>计划时段 <strong>{{ account.schedule_window }}</strong></div>{% endif %}
+            {% if account.schedule_close %}
+            <div><strong>今日收尾结果</strong></div>
+            <dl class="account-close-counts">
+              <div><dt>平台已接受</dt><dd>{{ account.schedule_close.accepted }}</dd></div>
+              <div><dt>平台拒收</dt><dd>{{ account.schedule_close.rejected }}</dd></div>
+              <div><dt>待核对</dt><dd>{{ account.schedule_close.unknown }}</dd></div>
+              <div><dt>未发送</dt><dd>{{ account.schedule_close.not_sent }}</dd></div>
+            </dl>
+            {% endif %}
+          </section>
+          {% endif %}
+          {% if account.account_incident %}
+          <section class="{{ 'danger-box' if account.account_paused else 'warning-box' }} account-send-incident" aria-label="账号级异常">
+            <div class="account-send-incident-head"><strong>{{ account.account_incident.title }}</strong>
+              {% if account.account_incident.lastSeen %}<span class="target-meta">最近发生 {{ account.account_incident.lastSeen }}</span>{% endif %}
+            </div>
+            <div{% if account.account_recovery %} data-account-recovery-state="{{ account.account_recovery.state }}"{% endif %}>{{ account.account_incident.nextStep }}</div>
+          </section>
           {% endif %}
 
           <div class="meta-strip">
@@ -218,21 +254,20 @@
           <div data-segment-panel="exceptions" {% if default_segment != "exceptions" %}hidden{% endif %}>
             <div class="target-list">
               {% for item in account.unconfirmed_targets %}
-              <article class="target-record">
+              <article class="target-record target-record-review">
                 <div class="target-record-main">
-                  <strong>{{ item.target }}</strong>
-                  <small>{{ item.categoryLabel }} · 已尝试 {{ item.attemptCount or 0 }} 次</small>
-                </div>
-                <div class="target-reason" title="{{ item.reason or item.confirmationDetail or '' }}">
-                  {{ item.reason or item.confirmationDetail or "发送结果缺少强确认" }}
+                  <strong>{{ item.target|display_name }}</strong>
+                  <small>{{ item.categoryLabel }}</small>
                 </div>
                 <span class="target-meta">{{ item.displayLastAttemptAt or item.displaySentAt or "-" }}</span>
+                <div class="target-reason">{{ item.skipReason or item.reasonDisplay or '发送结果缺少明确回执。' }}</div>
                 <form method="post" action="/accounts/{{ account.unique_id }}/retry-target?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}">
                   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                   <input type="hidden" name="account_ref" value="{{ account.account_ref }}">
                   <input type="hidden" name="login_generation" value="{{ account.login_generation|default('') }}">
                   <input type="hidden" name="target" value="{{ item.target }}">
-                  <button class="button button-soft button-sm" type="submit"><i data-lucide="refresh-cw"></i><span>重试</span></button>
+                  {{ unknown_delivery_ack() }}
+                  <button class="button button-soft button-sm" type="submit"><i data-lucide="refresh-cw"></i><span>仅重试此目标</span></button>
                 </form>
               </article>
               {% endfor %}
@@ -240,12 +275,13 @@
               {% for item in account.failed_targets %}
               <article class="target-record">
                 <div class="target-record-main">
-                  <strong>{{ item.target }}</strong>
-                  <small>{{ item.categoryLabel }} · 已尝试 {{ item.attemptCount or 0 }} 次</small>
+                  <strong>{{ item.target|display_name }}</strong>
+                  <small>{{ item.categoryLabel }}</small>
                 </div>
-                <div class="target-reason" title="{{ item.reason or '' }}">{{ item.reason or "未记录失败原因" }}</div>
+                <div class="target-reason">{{ item.reasonDisplay }}</div>
                 {% if item.skipReason %}<div class="target-skip muted compact">{{ item.skipReason }}</div>{% endif %}
-                <span class="target-meta">{{ item.displayLastAttemptAt or "-" }}</span>
+                {{ recovery_line(item) }}
+                <span class="target-meta">最近失败：{{ item.displayLastAttemptAt or "-" }}</span>
                 <form method="post" action="/accounts/{{ account.unique_id }}/retry-target?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}">
                   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                   <input type="hidden" name="account_ref" value="{{ account.account_ref }}">
@@ -259,11 +295,12 @@
               {% for item in account.account_blocked_targets %}
               <article class="target-record">
                 <div class="target-record-main">
-                  <strong>{{ item.target }}</strong>
+                  <strong>{{ item.target|display_name }}</strong>
                   <small>受账号异常影响</small>
                 </div>
-                <div class="target-reason" title="{{ item.reason or '' }}">{{ item.reason or item.categoryLabel }}</div>
+                <div class="target-reason">{{ item.reasonDisplay or '本次未向该目标提交消息。' }}</div>
                 {% if item.skipReason %}<div class="target-skip muted compact">{{ item.skipReason }}</div>{% endif %}
+                {{ recovery_line(item) }}
                 <span class="target-meta">{{ item.displayLastAttemptAt or "-" }}</span>
                 <form method="post" action="/accounts/{{ account.unique_id }}/retry-target?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}">
                   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -286,7 +323,7 @@
               {% for item in account.confirmed_targets %}
               <article class="target-record">
                 <div class="target-record-main">
-                  <strong>{{ item.target }}</strong>
+                  <strong>{{ item.target|display_name }}</strong>
                   <small>{{ item.confirmationLabel }}</small>
                 </div>
                 <div class="target-message" title="{{ item.message or '' }}">{{ item.message or "未保存消息正文" }}</div>
@@ -295,7 +332,7 @@
                   method="post"
                   action="/accounts/{{ account.unique_id }}/mark-target-unconfirmed?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}"
                   data-confirm-title="标记为待核验"
-                  data-confirm="将把“{{ item.target }}”的今日强确认记录改为待核验并加入补发队列。确认继续吗？"
+                  data-confirm="将把“{{ item.target|display_name }}”的今日强确认记录改为待核验并加入补发队列。确认继续吗？"
                   data-confirm-accept="标记待核验"
                 >
                   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -316,26 +353,24 @@
               {% for item in account.page_echo_targets %}
               <article class="target-record">
                 <div class="target-record-main">
-                  <strong>{{ item.target }}</strong>
-                  <small>{{ item.confirmationLabel }} · 已尝试 {{ item.attemptCount or 0 }} 次</small>
+                  <strong>{{ item.target|display_name }}</strong>
+                  <small>{{ item.confirmationLabel }}</small>
                 </div>
-                <div class="target-reason" title="{{ item.reason or item.confirmationDetail or '' }}">
-                  {{ item.reason or item.confirmationDetail or "已发出，但只取得页面回显这一弱证据" }}
-                </div>
+                <div class="target-reason">{{ item.reasonDisplay or '页面有回显，平台未确认。' }}</div>
                 {% if item.skipReason %}<div class="target-skip muted compact">{{ item.skipReason }}</div>{% endif %}
                 <span class="target-meta" title="{{ item.sentAt or '' }}">{{ item.displaySentAt or item.displayLastAttemptAt or "-" }}</span>
                 <form
                   method="post"
                   action="/accounts/{{ account.unique_id }}/mark-target-unconfirmed?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}"
-                  data-confirm-title="标记为待核验并重发"
-                  data-confirm="将把“{{ item.target }}”标记为待核验并加入补发队列，今日会再发一次。确认继续吗？"
-                  data-confirm-accept="标记并重发"
+                  data-confirm-title="标记为待核验"
+                  data-confirm="这只会更新“{{ item.target|display_name }}”的记录，不会直接发送。现有证据表明消息可能已送达，请先核对聊天记录。"
+                  data-confirm-accept="仅标记待核验"
                 >
                   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                   <input type="hidden" name="account_ref" value="{{ account.account_ref }}">
                   <input type="hidden" name="login_generation" value="{{ account.login_generation|default('') }}">
                   <input type="hidden" name="target" value="{{ item.target }}">
-                  <button class="button button-ghost button-sm" type="submit"><i data-lucide="repeat"></i><span>不确定，重发</span></button>
+                  <button class="button button-ghost button-sm" type="submit"><i data-lucide="flag"></i><span>标记待核验</span></button>
                 </form>
               </article>
               {% else %}
@@ -349,26 +384,24 @@
               {% for item in account.receipt_only_targets %}
               <article class="target-record">
                 <div class="target-record-main">
-                  <strong>{{ item.target }}</strong>
-                  <small>服务端回执成功，但页面未见新气泡 · 已尝试 {{ item.attemptCount or 0 }} 次</small>
+                  <strong>{{ item.target|display_name }}</strong>
+                  <small>平台已接受，尚未核对到匹配的消息气泡</small>
                 </div>
-                <div class="target-reason" title="{{ item.reason or item.confirmationDetail or '' }}">
-                  {{ item.confirmationDetail or item.reason or "服务端回执成功，但页面没有出现新的消息气泡" }}
-                </div>
+                <div class="target-reason">{{ item.reasonDisplay or '平台已接受，尚无页面确认。' }}</div>
                 {% if item.skipReason %}<div class="target-skip muted compact">{{ item.skipReason }}</div>{% endif %}
                 <span class="target-meta" title="{{ item.sentAt or '' }}">{{ item.displaySentAt or item.displayLastAttemptAt or "-" }}</span>
                 <form
                   method="post"
                   action="/accounts/{{ account.unique_id }}/mark-target-unconfirmed?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}"
-                  data-confirm-title="标记为待核验并重发"
-                  data-confirm="将把“{{ item.target }}”标记为待核验并加入补发队列，今日会再发一次。确认继续吗？"
-                  data-confirm-accept="标记并重发"
+                  data-confirm-title="标记为待核验"
+                  data-confirm="这只会更新“{{ item.target|display_name }}”的记录，不会直接发送。现有证据表明消息可能已送达，请先核对聊天记录。"
+                  data-confirm-accept="仅标记待核验"
                 >
                   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                   <input type="hidden" name="account_ref" value="{{ account.account_ref }}">
                   <input type="hidden" name="login_generation" value="{{ account.login_generation|default('') }}">
                   <input type="hidden" name="target" value="{{ item.target }}">
-                  <button class="button button-ghost button-sm" type="submit"><i data-lucide="repeat"></i><span>不确定，重发</span></button>
+                  <button class="button button-ghost button-sm" type="submit"><i data-lucide="flag"></i><span>标记待核验</span></button>
                 </form>
               </article>
               {% else %}
@@ -382,12 +415,22 @@
               {% for item in waiting_targets %}
               <article class="target-record">
                 <div class="target-record-main">
-                  <strong>{{ item.target }}</strong>
-                  <small>{% if item.status == "pending" %}等待计划时间{% else %}尚未处理{% endif %}</small>
+                  <strong>{{ item.target|display_name }}</strong>
+                  <small>{% if item.recovery %}自动补试队列{% elif item.status == "pending" %}等待计划时间{% else %}尚未处理{% endif %}</small>
                 </div>
                 <div class="target-message">好友索引：{% if item.friendIndex.seen %}已记录{% else %}尚未记录{% endif %}</div>
-                <span class="target-meta">{{ item.displayScheduledAt or "-" }}</span>
-                <span class="status-chip warning">待发送</span>
+                {{ recovery_line(item) }}
+                <span class="target-meta">{% if not item.recovery %}{{ item.displayScheduledAt or "-" }}{% endif %}</span>
+                {% if send_console.unified %}
+                <form method="post" action="/accounts/{{ account.unique_id }}/retry-target?ref={{ account.account_ref|urlencode }}&amp;generation={{ account.login_generation|default('')|urlencode }}"
+                      data-confirm-title="立即发送此目标" data-confirm="只尝试当前目标，不等待它的随机时间。" data-confirm-accept="立即发送">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="account_ref" value="{{ account.account_ref }}">
+                  <input type="hidden" name="login_generation" value="{{ account.login_generation|default('') }}">
+                  <input type="hidden" name="target" value="{{ item.target }}">
+                  <button class="button button-quiet button-sm" type="submit" data-disable-while-running {% if ops.task_lock.running %}disabled{% endif %}>立即发送</button>
+                </form>
+                {% else %}<span class="status-chip warning">待发送</span>{% endif %}
               </article>
               {% else %}
               <div class="empty-state">该账号今天没有待发送目标。</div>

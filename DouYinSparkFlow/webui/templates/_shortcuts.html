@@ -1,0 +1,11 @@
+<div class="sf-shortcuts">
+  <a href="/preferences/streak#messages"><i data-lucide="message-circle-heart"></i>发送模板</a>
+  <a href="/templates"><i data-lucide="sparkles"></i>通用模板</a>
+  {% if is_admin %}
+  <a href="/settings#notify"><i data-lucide="bell"></i>自动播报</a>
+  <a href="/ops/logs"><i data-lucide="scroll-text"></i>运行日志</a>
+  {% else %}
+  <a href="/login-workspace"><i data-lucide="scan-qr-code"></i>添加账号</a>
+  <a href="/setup"><i data-lucide="route"></i>使用引导</a>
+  {% endif %}
+</div>

@@ -25,8 +25,9 @@ REQUEST_TIMEOUT_SECONDS = 10.0
 DEFAULT_PROXY_URL = "http://proxy:7890"
 MESSAGE_PREFIX = "【抖音火花】"
 
-CHANNEL_NAMES = ("telegram", "dingtalk", "wecom", "webhook")
+CHANNEL_NAMES = ("telegram", "feishu", "dingtalk", "wecom", "webhook")
 CHANNEL_LABELS = {
+    "feishu": "飞书机器人",
     "telegram": "Telegram Bot",
     "dingtalk": "钉钉机器人",
     "wecom": "企业微信机器人",
@@ -35,18 +36,21 @@ CHANNEL_LABELS = {
 # Text fields the settings form may write, and which of them are secrets.
 # Secrets are only ever shown masked; an empty submit keeps the stored value.
 CHANNEL_FIELDS = {
+    "feishu": {"webhookUrl": "url", "secret": "secret"},
     "telegram": {"botToken": "secret", "chatId": "text"},
     "dingtalk": {"webhookUrl": "url", "secret": "secret"},
     "wecom": {"webhookUrl": "url"},
     "webhook": {"url": "url"},
 }
 SECRET_FIELDS = {
+    "feishu": ("webhookUrl", "secret"),
     "telegram": ("botToken",),
     "dingtalk": ("webhookUrl", "secret"),
     "wecom": ("webhookUrl",),
     "webhook": ("url",),
 }
 REQUIRED_FIELDS = {
+    "feishu": ("webhookUrl",),
     "telegram": ("botToken", "chatId"),
     "dingtalk": ("webhookUrl",),
     "wecom": ("webhookUrl",),
@@ -68,7 +72,8 @@ def normalize_notifications(raw):
     """Fill every channel key so old or partial config.json values still work."""
     raw = raw if isinstance(raw, dict) else {}
     incoming = raw.get("channels") if isinstance(raw.get("channels"), dict) else {}
-    defaults = DEFAULT_CONFIG["notifications"]["channels"]
+    defaults = {**DEFAULT_CONFIG["notifications"]["channels"],
+                "feishu": {"enabled": False, "useProxy": False, "webhookUrl": "", "secret": ""}}
     channels = {}
     for name, template in defaults.items():
         source = incoming.get(name) if isinstance(incoming.get(name), dict) else {}
@@ -160,8 +165,24 @@ def _require_http_url(url):
     return url
 
 
+def _feishu_endpoint(url):
+    if not re.fullmatch(r"https://open\.feishu\.cn/open-apis/bot/v2/hook/[a-zA-Z0-9_-]+", url):
+        raise ValueError("请填写飞书自定义机器人 HTTPS Webhook 地址")
+    return url
+
+
 def _build_request(name, channel, message):
     content = f"{message['title']}\n{message['text']}"
+    if name == "feishu":
+        url = _feishu_endpoint(channel.get("webhookUrl") or "")
+        payload = {"msg_type": "text", "content": {"text": content}}
+        secret = channel.get("secret")
+        if secret:
+            stamp = str(int(time.time()))
+            key = f"{stamp}\n{secret}".encode("utf-8")
+            payload.update(timestamp=stamp, sign=base64.b64encode(
+                hmac.digest(key, b"", "sha256")).decode("ascii"))
+        return url, payload
     if name == "telegram":
         token = channel.get("botToken") or ""
         chat_id = channel.get("chatId") or ""
@@ -226,6 +247,11 @@ def _check_response(name, response):
         raise ChannelError("返回内容不是 JSON")
     if not isinstance(data, dict):
         raise ChannelError("返回内容格式异常")
+    if name == "feishu":
+        code = data.get("code", data.get("StatusCode"))
+        if response.status_code != 200 or type(code) is not int or code != 0:
+            raise ChannelError("飞书机器人未确认接收，请检查地址、签名和安全设置")
+        return
     if name == "telegram":
         if not data.get("ok"):
             raise ChannelError(f"Telegram 返回错误（错误码 {data.get('error_code', '-')}）")
@@ -328,6 +354,8 @@ def apply_form(current, form):
     settings["enabled"] = str(form.get("notify_enabled", "")) == "on"
     for name in CHANNEL_NAMES:
         channel = settings["channels"][name]
+        if name == "feishu" and not any(str(k).startswith("notify_feishu_") for k in form):
+            continue  # An older tab cannot clear a channel it did not display.
         channel["enabled"] = str(form.get(f"notify_{name}_enabled", "")) == "on"
         if "useProxy" in channel:
             channel["useProxy"] = str(form.get(f"notify_{name}_use_proxy", "")) == "on"
@@ -342,6 +370,12 @@ def apply_form(current, form):
             elif submitted:
                 channel[field] = submitted
             if kind == "url" and channel[field]:
+                if name == "feishu":
+                    try:
+                        _feishu_endpoint(channel[field])
+                    except ValueError as exc:
+                        errors.append(str(exc))
+                    continue
                 parts = urlsplit(channel[field])
                 if parts.scheme not in ("http", "https") or not parts.netloc:
                     errors.append(f"{CHANNEL_LABELS[name]} 的地址必须以 http:// 或 https:// 开头")

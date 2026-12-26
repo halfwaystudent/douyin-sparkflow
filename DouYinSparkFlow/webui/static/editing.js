@@ -109,6 +109,7 @@
           const count = card.querySelector("[data-account-target-count]");
           if (name) name.textContent = data.account.username;
           if (count) count.textContent = data.account.target_count;
+          form.dispatchEvent(new CustomEvent("friend-bindings", {bubbles: true, detail: data.account.bindings}));
           const enabled = card.querySelector("[data-account-enabled]");
           if (enabled) {
             enabled.textContent = data.account.enabled ? "已启用" : "已停用";

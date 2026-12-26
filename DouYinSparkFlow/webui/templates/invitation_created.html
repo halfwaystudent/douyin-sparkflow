@@ -9,6 +9,6 @@
   <label class="field"><span>邀请链接（只在此页显示）</span><input type="text" readonly value="{{ invitation_url }}" data-invitation-url autocomplete="off" spellcheck="false"></label>
   <button class="button button-primary" type="button" data-copy-invitation>复制邀请链接</button>
   <p role="status" aria-live="polite" data-invitation-copy-status></p>
-  <a class="button button-quiet" href="/settings?_anchor=registration">返回注册设置</a>
+  <a class="button button-quiet" href="{{ back_url|default('/settings?_anchor=registration') }}">{{ back_label|default('返回注册设置') }}</a>
 </section>
 {% endblock %}

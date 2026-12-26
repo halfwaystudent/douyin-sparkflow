@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 from core import im_receipt, refusal_retry, streak_state, tasks
 from tests import test_refusal_retry as retry_tests
-from tests.test_refusal_retry import account, NOW, WINDOW
+from tests.test_refusal_retry import refused_8610 as account, NOW, WINDOW
 from tests import test_im_receipt as receipt_fixtures
 
 

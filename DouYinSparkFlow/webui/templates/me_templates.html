@@ -1,0 +1,69 @@
+{% extends 'base.html' %}
+{% block nav_key %}settings{% endblock %}
+{% block page_key %}me-panel{% endblock %}
+{% block title %}通用模板{% endblock %}
+{% block crumb_title %}通用模板{% endblock %}
+{% block page_title %}通用模板{% endblock %}
+{% block page_sub %}<p class="page-sub">{% if is_admin %}每行一条文案，系统发送时按变体随机选择。{% else %}按账号管理你的发送文案，或从公共模板库挑选模板。{% endif %}</p>{% endblock %}
+{% block content %}
+<div class="v4-stack me-single-panel" style="max-width:780px">
+  {% if is_admin %}
+  <section class="card me-templates-card">
+    <div class="card-head">
+      <div><h2><i data-lucide="message-circle-heart"></i>默认发送文案</h2><p>账号没有自定义内容时，从这里选取文案发送。</p></div>
+    </div>
+    <form method="post" action="/config" class="form-stack">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="next" value="/me/templates">
+      <label class="field"><span>候选文案 <small>每行一条</small></span><textarea name="messageVariants" rows="6" placeholder="例如 [互动表情:续火花]">{{ runtime_config.sendStrategy.messageVariants|join('\n') }}</textarea><small>填写后优先从变体中随机选一条；留空则使用下方固定文案。</small></label>
+      <label class="field"><span>固定消息模板</span><input type="text" name="messageTemplate" value="{{ runtime_config.messageTemplate }}"></label>
+      <div class="me-preview-box">当前主文案预览：<b>{{ runtime_config.messageTemplate or '（未设置固定文案）' }}</b><span>· 当前 {{ variant_count }} 条候选</span></div>
+      <details class="settings-message-rules">
+        <summary>发送间隔与顺序（可选）</summary>
+        <div class="form-grid" style="margin-top:12px">
+          <label class="field"><span>最短间隔（秒）</span><input type="number" name="messageIntervalSecondsMin" min="0" value="{{ runtime_config.sendStrategy.messageIntervalSecondsMin }}"></label>
+          <label class="field"><span>最长间隔（秒）</span><input type="number" name="messageIntervalSecondsMax" min="0" value="{{ runtime_config.sendStrategy.messageIntervalSecondsMax }}"></label>
+        </div>
+        <label class="field" style="margin-top:12px"><span>发送顺序</span>
+          <select name="shuffleTargets">
+            <option value="on" {% if runtime_config.sendStrategy.shuffleTargets %}selected{% endif %}>随机打乱</option>
+            <option value="" {% if not runtime_config.sendStrategy.shuffleTargets %}selected{% endif %}>按配置顺序</option>
+          </select>
+        </label>
+      </details>
+      <div class="form-actions">
+        <button class="button button-primary" type="submit"><i data-lucide="check"></i><span>保存模板</span></button>
+      </div>
+    </form>
+  </section>
+  <div class="v4-list me-panel-links">
+    <a class="v4-row clickable" href="/templates">
+      <span class="v4-me-lead"><i data-lucide="message-circle-heart" aria-hidden="true"></i></span>
+      <span class="v4-row-copy"><b>公共模板库</b><small>浏览公共模板并复制到指定账号</small></span>
+      <span class="v4-row-end"><i data-lucide="chevron-right" class="v4-chev" aria-hidden="true"></i></span>
+    </a>
+    <a class="v4-row clickable" href="/preferences/streak">
+      <span class="v4-me-lead"><i data-lucide="calendar-clock" aria-hidden="true"></i></span>
+      <span class="v4-row-copy"><b>按账号自定义</b><small>个别账号的候选文案与发送时段单独设置</small></span>
+      <span class="v4-row-end"><i data-lucide="chevron-right" class="v4-chev" aria-hidden="true"></i></span>
+    </a>
+  </div>
+  {% else %}
+  <section class="card form-stack">
+    <h2 class="card-title"><i data-lucide="message-circle-heart"></i>我的发送内容</h2>
+    <p class="muted" style="margin:0;line-height:1.6">全局默认文案由管理员统一维护。你可以在「我的发送偏好」里为自己名下的抖音号单独设置候选文案，也可以从公共模板库复制喜欢的文案。</p>
+    <div class="form-actions">
+      <a class="button button-primary" href="/preferences/streak"><span>前往我的发送偏好</span></a>
+    </div>
+  </section>
+  <div class="v4-list me-panel-links">
+    <a class="v4-row clickable" href="/templates">
+      <span class="v4-me-lead"><i data-lucide="message-circle-heart" aria-hidden="true"></i></span>
+      <span class="v4-row-copy"><b>公共模板库</b><small>浏览公共模板并复制到指定账号</small></span>
+      <span class="v4-row-end"><i data-lucide="chevron-right" class="v4-chev" aria-hidden="true"></i></span>
+    </a>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}
+

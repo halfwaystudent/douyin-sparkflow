@@ -8,6 +8,13 @@ from webui.login_guard import LoginThrottle
 from webui.users import UserStoreError, authenticate
 from utils.secure_storage import encryption_required, storage_cipher
 
+def _redirect_after(form, default):
+    nxt = str(form.get("next") or "").strip()
+    if nxt.startswith("/me/") and not nxt.startswith("//") and "\\" not in nxt and "\r" not in nxt and "\n" not in nxt:
+        return nxt
+    return default
+
+
 
 def register_routes(app, render, flash, throttle, secure_cookie):
     attempts = LoginThrottle()
@@ -97,7 +104,7 @@ def register_routes(app, render, flash, throttle, secure_cookie):
             flash(request, "注册设置已保存。", "success")
         except (ValueError, UserStoreError) as exc:
             flash(request, str(exc), "error")
-        return RedirectResponse("/settings?_anchor=registration", status_code=303)
+        return RedirectResponse(_redirect_after(form, "/settings?_anchor=registration"), status_code=303)
 
     @app.post("/admin/invitations/create")
     async def create_invitation(request: Request):
@@ -108,14 +115,14 @@ def register_routes(app, render, flash, throttle, secure_cookie):
             token = await run_credential_work(admin_operation, request, principal, registration.create_invitation, principal["username"], int(form.get("hours", 24)))
         except (ValueError, UserStoreError) as exc:
             flash(request, str(exc), "error")
-            return RedirectResponse("/settings?_anchor=registration", status_code=303)
+            return RedirectResponse(_redirect_after(form, "/settings?_anchor=registration"), status_code=303)
         scheme = "https" if secure_cookie else request.url.scheme
         url = f"{scheme}://{request.url.netloc}/register#invite={token}"
-        return await run_auth_read(lambda: render(request, "invitation_created.html", {"invitation_url": url, "registration_closed": registration.policy()["mode"] == "closed"}))
+        return await run_auth_read(lambda: render(request, "invitation_created.html", {"invitation_url": url, "registration_closed": registration.policy()["mode"] == "closed", "back_url": _redirect_after(form, "/settings?_anchor=registration"), "back_label": "返回成员与邀请" if str(form.get("next") or "").startswith("/me/") else "返回注册设置"}))
 
     @app.post("/admin/invitations/{invitation_id}/revoke")
     async def revoke_invitation(request: Request, invitation_id: str):
-        _, principal, error = await admin_form(request)
+        form, principal, error = await admin_form(request)
         if error:
             return error
         try:
@@ -123,4 +130,4 @@ def register_routes(app, render, flash, throttle, secure_cookie):
         except UserStoreError as exc:
             return PlainTextResponse(str(exc), status_code=403)
         flash(request, "邀请已撤销。", "success")
-        return RedirectResponse("/settings?_anchor=registration", status_code=303)
+        return RedirectResponse(_redirect_after(form, "/settings?_anchor=registration"), status_code=303)

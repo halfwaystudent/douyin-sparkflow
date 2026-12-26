@@ -13,7 +13,8 @@ from core.browser import (
     release_browser_account_lock,
 )
 from core import im_ui
-from core.friend_identity import UserDetailCollector
+from core import session_check
+from core.friend_identity import UserDetailCollector, combine_scan_entries, uid_collection_enabled
 from core.identity import (
     CATEGORY_IDENTITY_CONFLICT,
     CATEGORY_IDENTITY_UNVERIFIED,
@@ -41,6 +42,8 @@ CATEGORY_BROWSER_CLEANUP_BLOCKED = "browser_cleanup_blocked"
 
 CATEGORY_LABELS = {
     CATEGORY_LOGIN_REQUIRED: "登录失效",
+    CATEGORY_IDENTITY_CONFLICT: "账号身份冲突",
+    "browser_page_unavailable": "身份暂时无法核实",
     CATEGORY_NETWORK_UNAVAILABLE: "网络不可用",
     CATEGORY_STRUCTURE_CHANGED: "页面结构变化",
     CATEGORY_EMPTY_RESULT: "未读到好友",
@@ -67,10 +70,16 @@ class FriendScanResult(list):
         super().__init__(names)
         self.complete = bool(complete)
         self.reason = str(reason or "")
-        # Friend uids read passively from the page's own user_detail responses.
+        # Passive profile responses and proven one-to-one list rows.
         # They only add stable keys; names and completeness stay DOM-owned.
         self.uid_entries = [dict(entry) for entry in uid_entries or ()]
         self.uid_summary = dict(uid_summary or {})
+
+    def finish_identities(self, collector, account):
+        self.uid_summary = collector.summary()
+        rows = self.uid_entries if self.complete and not self.uid_summary.get("disabled") else []
+        self.uid_entries = combine_scan_entries(collector.entries(), rows, account)
+        self.uid_summary.update(rowCount=len(rows), uidCount=len(self.uid_entries))
 
 
 class FriendRefreshError(RuntimeError):
@@ -435,22 +444,37 @@ async def _wait_for_chat_or_login(page, timeout_seconds=FRIEND_LIST_READY_TIMEOU
 
 
 async def _read_friend_name(element):
-    """Return the row's nickname, or "" when the row has no nickname node.
-
-    A chat row also renders the last message and its timestamp, so reading the
-    row's first text line turned "16:23" and unread counters into friends.
-    """
     for selector in FRIEND_NAME_SELECTORS:
         try:
             locator = element.locator(selector).first
             if await locator.count() == 0:
                 continue
-            name = (await locator.inner_text(timeout=1000)).strip()
+            raw_text = await locator.inner_text(timeout=1000)
+            name = raw_text.strip() or raw_text.replace("\r", " ").replace("\n", " ")
         except Exception:
             continue
         if name:
             return name
     return ""
+
+
+async def _legacy_friend_entry(element, name):
+    from core.friend_chat_guard import _COMMON
+    # Match the sender's legacy row and reread the title synchronously with
+    # its identity. A recycled row can never inherit a prior row's name.
+    script = "(row, name)=>{" + _COMMON + r"""
+    if (!legacyRows().includes(row) || nameOf(row) !== name || !committedFiber(row).committed) return null;
+    const ids = read(row), uid = ids.peer[0], secUid = ids.sec[0];
+    if (!consistent(ids) || !secUid || !/^[1-9]\d{0,24}$/.test(uid || '') ||
+        (!ids.conversation.length && !ids.thread.length)) return null;
+    if (ids.thread.length && ids.thread[0].split(':').slice(2).filter(id => id === uid).length !== 1) return null;
+    return {uid, secUid, nickname:name};
+    }"""
+    try:
+        entry = await element.evaluate(script, name)
+    except Exception:
+        return None
+    return entry if isinstance(entry, dict) and entry.get("nickname") == name else None
 
 
 async def _legacy_friend_ui_present(page):
@@ -492,6 +516,8 @@ async def collect_friend_names(page, on_progress=None):
     seen_names = set()
     idle_rounds = 0
     stuck_rounds = 0
+    collect_ids = uid_collection_enabled("refresh")
+    row_entries = {}
 
     while True:
         _, target_locator = await _first_visible_locator(page, FRIEND_ROW_SELECTORS)
@@ -504,6 +530,10 @@ async def collect_friend_names(page, on_progress=None):
         new_names_count = 0
         for element in target_elements:
             name = await _read_friend_name(element)
+            if name and collect_ids:
+                peer = await _legacy_friend_entry(element, name)
+                if peer:
+                    row_entries[(name, peer["uid"], peer["secUid"])] = peer
             if not name or name in seen_names:
                 continue
             seen_names.add(name)
@@ -515,7 +545,7 @@ async def collect_friend_names(page, on_progress=None):
 
         no_more_selector, _ = await _first_visible_locator(page, NO_MORE_SELECTORS)
         if no_more_selector:
-            return FriendScanResult(found_names, complete=True)
+            return FriendScanResult(found_names, complete=True, uid_entries=row_entries.values())
 
         loading_selector, _ = await _first_visible_locator(page, LOADING_SELECTORS)
         if loading_selector:
@@ -539,7 +569,7 @@ async def collect_friend_names(page, on_progress=None):
         if int(metrics.get("scrollHeight") or 0) <= int(metrics.get("clientHeight") or 0):
             # The container has nothing below the viewport, so the virtual list
             # has already rendered every row: the read provably reached the end.
-            return FriendScanResult(found_names, complete=True)
+            return FriendScanResult(found_names, complete=True, uid_entries=row_entries.values())
 
         before_top = await page.evaluate("(element) => element.scrollTop", scrollable_element)
         await page.evaluate(
@@ -575,7 +605,7 @@ async def collect_friend_names(page, on_progress=None):
 
 
 async def _read_saas_friend_row(element):
-    """Return ``(name, conversation_type)`` for one SaaS conversation row.
+    """Return ``(name, conversation_type, optional_identity)`` for one SaaS conversation row.
 
     ``conversation_type`` comes from the row's React fiber
     (``memoizedProps.conversation.type``): the 消息/全部 filter lists every
@@ -587,8 +617,8 @@ async def _read_saas_friend_row(element):
     from core import saas_group_guard
     snapshot = await saas_group_guard.read_row_metadata(element)
     if not snapshot:
-        return "", None
-    return snapshot["name"], snapshot["type"]
+        return "", None, None
+    return snapshot["name"], snapshot["type"], snapshot.get("uid") and snapshot
 
 
 async def _collect_saas_friend_names(page, on_progress=None):
@@ -620,6 +650,8 @@ async def _collect_saas_friend_names(page, on_progress=None):
     previous_snapshot = None
     stuck_rounds = 0
     started_list = False
+    collect_ids = uid_collection_enabled("refresh")
+    row_entries = {}
 
     while loop.time() < deadline:
         _, container = await first_scrollable_element(page, SAAS_FRIEND_SCROLL_SELECTORS)
@@ -649,8 +681,11 @@ async def _collect_saas_friend_names(page, on_progress=None):
         row_snapshot = []
         unresolved = False
         for element in visible_rows:
-            name, conversation_type = await _read_saas_friend_row(element)
-            row_snapshot.append((conversation_type, name))
+            name, conversation_type, peer = await _read_saas_friend_row(element)
+            pair = (peer["uid"], peer["secUid"]) if collect_ids and peer else None
+            row_snapshot.append((conversation_type, name, pair))
+            if pair and conversation_type == 1 and name:
+                row_entries[(name, pair)] = dict(nickname=name, uid=pair[0], secUid=pair[1])
             if conversation_type is None or (conversation_type == 1 and not name):
                 unresolved = True
             if conversation_type == 1 and name and name not in seen_names:
@@ -688,7 +723,7 @@ async def _collect_saas_friend_names(page, on_progress=None):
                 previous_snapshot = snapshot
             elif loop.time() - quiet_since >= SAAS_FRIEND_QUIET_SECONDS:
                 if await im_ui.saas_filter_is_active(page, "friend"):
-                    return FriendScanResult(found_names, complete=True)
+                    return FriendScanResult(found_names, complete=True, uid_entries=row_entries.values())
                 break
             stuck_rounds = 0
         else:
@@ -712,7 +747,8 @@ async def _read_saas_friend_name(element):
         locator = element.locator(SAAS_FRIEND_NAME_SELECTOR).first
         if await locator.count() == 0:
             return ""
-        return (await locator.inner_text(timeout=1000)).strip()
+        raw_text = await locator.inner_text(timeout=1000)
+        return raw_text.strip() or raw_text.replace("\r", " ").replace("\n", " ")
     except Exception:
         return ""
 
@@ -748,6 +784,31 @@ def _is_creator_page(url, *, chat=False):
         )
     except (TypeError, ValueError):
         return False
+
+
+async def _verify_bound_chat_list(page):
+    """Prove the current list is readable after checking the browser UID."""
+    await _ensure_logged_in(page)
+    saas = await im_ui.wait_for_saas_ui(
+        page, timeout_ms=SAAS_UI_DETECT_TIMEOUT_MS,
+        legacy_probe=lambda: _legacy_friend_ui_present(page),
+    )
+    if saas:
+        try:
+            if not await im_ui.activate_saas_filter(page, "friend"):
+                raise FriendRefreshError("无法确认新版私信页的会话筛选状态。")
+        except im_ui.SaasFilterError as exc:
+            raise FriendRefreshError("新版私信页的会话筛选暂不可用。") from exc
+        await _wait_for_saas_rows_or_empty(page)
+        if not await im_ui.saas_filter_is_active(page, "friend"):
+            raise FriendRefreshError("验证期间会话筛选状态已变化。")
+    elif await _legacy_friend_ui_present(page):
+        await _click_friends_tab(page)
+        await _wait_for_friend_rows_or_empty(page)
+    else:
+        await _ensure_logged_in(page)
+        raise FriendRefreshError("未识别到可用的私信列表。")
+    await _ensure_logged_in(page)
 
 
 async def _verify_import_on_chat(page, context):
@@ -1008,8 +1069,9 @@ async def _fetch_account_friends_once(
                     )
                 # An SPA shell alone is not a usable chat view. Read friend
                 # readiness only after proving whose browser session it is.
-                await _click_friends_tab(page)
-                await _wait_for_friend_rows_or_empty(page)
+                await _verify_bound_chat_list(page)
+                if not _is_creator_page(page.url, chat=True):
+                    raise FriendRefreshError("私信页发生跳转，无法确认登录状态。")
             return {
                 # Page text only (handle or UID); not an identity proof.
                 "unique_id": normalize_unique_id(identity.get("unique_id")),
@@ -1023,12 +1085,18 @@ async def _fetch_account_friends_once(
         await page.goto(CHAT_PAGE_URL, wait_until="commit", timeout=FRIEND_LIST_READY_TIMEOUT_SECONDS * 1000)
         await asyncio.sleep(1)
 
+        if session_check.has_conflict(account):
+            raise FriendRefreshError("账号存在身份冲突，请重新登录。", category=CATEGORY_IDENTITY_CONFLICT)
+        if account_uid(account):
+            try:
+                await session_check.verify_browser(context, account)
+            except session_check.SessionError as exc:
+                raise FriendRefreshError(str(exc), category=exc.category) from exc
         friends = await collect_friend_names(page, on_progress=on_progress)
         if not isinstance(friends, FriendScanResult):
             friends = FriendScanResult(friends)
         await uid_collector.drain(timeout=UID_DRAIN_TIMEOUT_SECONDS)
-        friends.uid_entries = uid_collector.entries()
-        friends.uid_summary = uid_collector.summary()
+        friends.finish_identities(uid_collector, account)
         logger.info(
             "Friend uid collection account=%s responses=%s parsed=%s uids=%s errors=%s",
             account_name or "unknown",
@@ -1288,7 +1356,8 @@ async def fetch_account_friends(account, on_progress=None):
                 network_mode,
             )
         except FriendRefreshError as exc:
-            if exc.category in {CATEGORY_LOGIN_REQUIRED, CATEGORY_BROWSER_CLEANUP_BLOCKED, "browser_dialog_blocked"}:
+            if exc.category in {CATEGORY_LOGIN_REQUIRED, CATEGORY_BROWSER_CLEANUP_BLOCKED,
+                                CATEGORY_IDENTITY_CONFLICT, "browser_dialog_blocked"}:
                 raise
             last_error = exc
             logger.warning("Friend refresh route=%s failed; trying next route: %s", network_mode, exc)

@@ -85,6 +85,37 @@ class ParseSendResponseTests(unittest.TestCase):
         self.assertTrue(result["hasServerMessageId"])
         self.assertEqual(LOG_ID, result["logId"])
 
+    def test_ids_are_exposed_only_as_bounded_fingerprints(self):
+        result = im_receipt.parse_send_response(ACCEPTED)
+
+        self.assertEqual("uuid", result["clientMessageIdShape"])
+        self.assertRegex(result["clientMessageFingerprint"], r"^[0-9a-f]{64}$")
+        self.assertRegex(result["serverMessageFingerprint"], r"^[0-9a-f]{64}$")
+        serialized = json.dumps(result)
+        self.assertNotIn(CLIENT_MSG_ID, serialized)
+        self.assertNotIn(str(SERVER_MSG_ID), serialized)
+
+    def test_client_id_projection_is_strict_without_changing_acceptance(self):
+        prefix = vfield(1, SERVER_MSG_ID) + vfield(3, 0)
+        suffix = vfield(5, 0)
+        cases = {
+            "opaque": (bfield(4, "x" * im_receipt.MAX_CLIENT_MESSAGE_ID_BYTES), "opaque", True),
+            "too long": (bfield(4, "x" * (im_receipt.MAX_CLIENT_MESSAGE_ID_BYTES + 1)), "invalid", False),
+            "invalid utf8": (bfield(4, b"\xff"), "invalid", False),
+            "invalid shape": (bfield(4, "contains space"), "invalid", False),
+            "wrong wire": (vfield(4, 7), "invalid", False),
+            "duplicate": (bfield(4, CLIENT_MSG_ID) + bfield(4, "other"), "ambiguous", False),
+            "missing": (b"", "missing", False),
+        }
+        for name, (field, shape, has_fingerprint) in cases.items():
+            with self.subTest(name=name):
+                result = im_receipt.parse_send_response(response(body=prefix + field + suffix))
+                self.assertTrue(result["ok"])
+                self.assertEqual(shape, result["clientMessageIdShape"])
+                self.assertEqual(has_fingerprint, bool(result["clientMessageFingerprint"]))
+                self.assertNotIn("contains space", json.dumps(result))
+                self.assertNotIn(CLIENT_MSG_ID, json.dumps(result))
+
     def test_refusal_inside_check_message_is_not_ok_even_with_a_message_id(self):
         # The live 8101 refusal still carries a server message id and
         # check_code 0; only the embedded JSON says no.
@@ -92,6 +123,114 @@ class ParseSendResponseTests(unittest.TestCase):
 
         self.assertFalse(result["ok"])
         self.assertEqual({"status_code": 8101, "raw_check_code": 1}, result["checkCodes"])
+        self.assertFalse(result["checkHintPresent"])
+        self.assertEqual(2, result["checkMessageType"])
+        self.assertIn("status_msg.msg_type:int", result["checkMessageShape"])
+
+    def test_refusal_diagnostics_keep_only_sanitized_whitelisted_hints(self):
+        raw = response(
+            body=send_body(
+                status=3,
+                check_code=2,
+                check_message=json.dumps(
+                    {
+                        "status_code": 8610,
+                        "tips": " 发送频繁\n请稍后访问 https://secret.example/path ",
+                        "message": "session ABCDEFGHIJKLMNOPQRSTUVWXYZ123456",
+                        "status_msg": {"msg_type": 2, "message": "联系 123456789012345"},
+                        "raw_check_code": 2,
+                        "private_payload": "must-not-be-persisted",
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        )
+
+        result = im_receipt.parse_send_response(raw)
+
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["checkHintPresent"])
+        self.assertEqual(2, result["checkMessageType"])
+        self.assertEqual(
+            [{"source": "tips", "text": "发送频繁 请稍后访问 [url]"}],
+            result["checkHints"],
+        )
+        serialized = json.dumps(result, ensure_ascii=False)
+        self.assertNotIn("must-not-be-persisted", serialized)
+        self.assertNotIn("secret.example", serialized)
+        self.assertNotIn("ABCDEFGHIJKLMNOPQRSTUVWXYZ", serialized)
+        self.assertNotIn("private_payload", serialized)
+
+    def test_live_nested_status_message_tip_is_extracted(self):
+        raw = response(
+            body=send_body(
+                status=3,
+                check_code=2,
+                check_message=json.dumps(
+                    {
+                        "status_code": 8610,
+                        "tips": "",
+                        "status_msg": {
+                            "msg_type": 2,
+                            "msg_content": {"tips": "平台返回的具体提示", "template": []},
+                        },
+                        "raw_check_code": 2,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        )
+
+        result = im_receipt.parse_send_response(raw)
+
+        self.assertEqual(
+            [{"source": "status_msg.msg_content.tips", "text": "平台返回的具体提示"}],
+            result["checkHints"],
+        )
+
+    def test_live_decision_projection_is_bounded_and_drops_template_values(self):
+        canary = "PRIVATE-CANARY-VALUE"
+        raw = response(
+            body=send_body(
+                status=3,
+                check_code=2,
+                check_message=json.dumps({
+                    "status_code": 8610,
+                    "raw_check_code": 2,
+                    "decision_type": "cooldown",
+                    "decision_conf": json.dumps({"enabled": True, "type": "risk", "token": canary}),
+                    "popup_conf": json.dumps({"show": False, "style": "toast", "text": canary}),
+                    "identity_verification_decision": "none",
+                    "extra": json.dumps({"cookie": canary}),
+                    "status_msg": {"msg_type": 2, "msg_content": {"template": [
+                        {"type": "notice", "text": canary, canary: "dynamic-key"}
+                    ]}},
+                    canary: {"value": "dynamic-key"},
+                }),
+            )
+        )
+        result = im_receipt.parse_send_response(raw)
+        self.assertFalse(result["ok"])
+        self.assertEqual("cooldown", result["checkDecision"]["decision_type"])
+        self.assertEqual({"enabled": True, "type": "risk"}, result["checkDecision"]["decision_conf"])
+        self.assertEqual({"show": False, "style": "toast"}, result["checkDecision"]["popup_conf"])
+        self.assertEqual({"present": True, "type": "str"}, result["checkExtra"])
+        self.assertEqual({"present": True, "type": "array", "count": 1}, result["checkTemplate"])
+        self.assertNotIn(canary, json.dumps(result))
+        self.assertEqual(3, result["sendStatus"])
+        self.assertEqual(2, result["checkCode"])
+        self.assertEqual({"status_code": 8610, "raw_check_code": 2}, result["checkCodes"])
+
+    def test_non_json_check_message_never_emits_raw_diagnostics(self):
+        secret = "private-server-text"
+        result = im_receipt.parse_send_response(
+            response(body=send_body(check_message=f'{secret} "status_code":8610'))
+        )
+
+        self.assertFalse(result["checkHintPresent"])
+        self.assertEqual([], result["checkHints"])
+        self.assertEqual([], result["checkMessageShape"])
+        self.assertNotIn(secret, json.dumps(result))
 
     def test_every_non_zero_code_or_missing_piece_is_not_ok(self):
         cases = {
@@ -218,7 +357,42 @@ class ObserverReceiptTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(receipt["ok"])
         self.assertFalse(receipt["protoOk"])
         self.assertEqual(8101, tasks._receipt_rejection(receipt)["value"])
+        self.assertFalse(receipt["protoCheckHintPresent"])
+        self.assertEqual(2, receipt["protoCheckMessageType"])
+        self.assertIn("status_msg.msg_type:int", receipt["protoCheckMessageShape"])
         self.assertFalse(streak_state.receipt_is_strong(receipt))
+
+    async def test_observer_persists_only_sanitized_check_message_diagnostics(self):
+        raw = response(
+            body=send_body(
+                status=3,
+                check_code=2,
+                check_message=json.dumps(
+                    {
+                        "status_code": 8610,
+                        "tips": "稍后重试 https://private.example/path",
+                        "status_msg": {"msg_type": 2},
+                        "raw_check_code": 2,
+                        "secret": "do-not-store",
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        )
+
+        receipt = await self._observe(raw)
+
+        self.assertEqual([{"source": "tips", "text": "稍后重试 [url]"}], receipt["protoCheckHints"])
+        self.assertEqual(2, receipt["protoCheckMessageType"])
+        self.assertNotIn("secret", json.dumps(receipt, ensure_ascii=False))
+        self.assertNotIn("do-not-store", json.dumps(receipt, ensure_ascii=False))
+        self.assertNotIn("private.example", json.dumps(receipt, ensure_ascii=False))
+
+    async def test_rejection_reason_does_not_retain_raw_server_text(self):
+        raw = b'{"status_code":8610,"message":"private response body"}'
+        receipt = await self._observe(raw, base64_encoded=False)
+        self.assertEqual(receipt['reason'], 'status_code=8610')
+        self.assertNotIn('private response body', str(receipt))
 
     async def test_accepted_body_with_http_error_is_not_ok(self):
         receipt = await self._observe(ACCEPTED, status=500)

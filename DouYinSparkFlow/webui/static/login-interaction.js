@@ -5,13 +5,36 @@
     if (!panel || !root) return;
     const image = panel.querySelector("[data-interaction-image]");
     const status = panel.querySelector("[data-interaction-status]");
-    const input = panel.querySelector("[data-interaction-text]");
-    const send = panel.querySelector("[data-interaction-send]");
-    const expand = panel.querySelector("[data-interaction-expand]");
+    const input = panel.querySelector("[data-interaction-keyboard]");
     const refresh = panel.querySelector("[data-interaction-refresh]");
-    const keys = Array.from(panel.querySelectorAll("[data-interaction-key]"));
+    const zoom = panel.querySelector("[data-browser-zoom]");
+    const pan = panel.querySelector("[data-browser-pan]");
+    const viewport = panel.querySelector(".interaction-viewport");
+    let panStart = null;
+    const setPan = (enabled) => {
+      panStart = null;
+      panel.classList.toggle("panning", enabled);
+      if (!pan) return;
+      pan.setAttribute("aria-pressed", String(enabled));
+      pan.textContent = enabled ? "操作窗口" : "移动画面";
+      if (enabled) message("拖动画面定位，点“操作窗口”后就能继续点击和输入。");
+      else if (ready) message("点击画面里的输入框即可打字。");
+    };
+    const setZoom = (enabled) => {
+      if (!zoom || !viewport || !pan) return;
+      panel.classList.toggle("zoomed", enabled);
+      zoom.setAttribute("aria-pressed", String(enabled));
+      zoom.textContent = enabled ? "适应屏幕" : "放大画面";
+      pan.hidden = !enabled;
+      setPan(false);
+      // The creator login form sits on the right, around (0.78, 0.43).
+      viewport.scrollLeft = enabled ? viewport.scrollWidth * 0.78 - viewport.clientWidth / 2 : 0;
+      viewport.scrollTop = enabled ? viewport.scrollHeight * 0.43 - viewport.clientHeight / 2 : 0;
+    };
+    zoom?.addEventListener("click", () => setZoom(!panel.classList.contains("zoomed")));
+    pan?.addEventListener("click", () => setPan(!panel.classList.contains("panning")));
     let stopped = false, frameBusy = false, objectUrl = "", dragging = false;
-    let timer = null, epoch = 0, ready = false, failures = 0, statusUntil = 0, textPending = false;
+    let timer = null, epoch = 0, ready = false, failures = 0, statusUntil = 0;
     let lastPoint = null, pendingMove = null, moving = false, queue = Promise.resolve(), pendingActions = 0;
     let wheelTimer = null, wheelSending = false, pendingWheel = 0, lastActivity = Date.now();
     const requests = new Set();
@@ -22,12 +45,13 @@
     const message = (text, hold = 0) => { status.textContent = text; statusUntil = hold ? Date.now() + hold : 0; };
     const setReady = (value) => {
       ready = value;
+      if (zoom) zoom.disabled = !value;
       input.disabled = !value;
-      send.disabled = !value || textPending;
-      keys.forEach((button) => { button.disabled = !value; });
+      if (!value) { input.blur(); forgetFocus(); }
     };
     const clear = () => {
       input.value = "";
+      setZoom(false);
       image.hidden = true;
       image.removeAttribute("src");
       if (objectUrl) URL.revokeObjectURL(objectUrl);
@@ -36,7 +60,6 @@
       moving = false;
       pendingMove = null;
       pendingWheel = 0;
-      textPending = false;
       wheelSending = false;
       setReady(false);
     };
@@ -97,9 +120,16 @@
       lastActivity = Date.now();
       pendingActions += 1;
       clearTimeout(timer);
+      const focus = activeFocus;
       const task = queue.catch(() => {}).then(async () => {
         if (!current(heldTicket, heldEpoch)) return false;
-        return Boolean(await request("action", value, heldTicket, heldEpoch));
+        if ((value.type === "text" || value.type === "key") && !focus?.editable) return false;
+        const result = await request("action", value, heldTicket, heldEpoch);
+        if (value.phase === "up" && focus) {
+          focus.editable = result?.editable === true;
+          if (!focus.editable && activeFocus === focus) input.blur();
+        }
+        return Boolean(result);
       }).finally(() => {
         if (heldEpoch === epoch) {
           pendingActions -= 1;
@@ -114,6 +144,21 @@
       queue = task;
       return task;
     };
+    // Chromium can return a valid JPEG before the login page has painted.
+    const isBlankFrame = (source) => {
+      const sample = document.createElement("canvas");
+      sample.width = 160;
+      sample.height = 100;
+      const ctx = sample.getContext("2d");
+      if (!ctx) return false;
+      ctx.drawImage(source, 0, 0, sample.width, sample.height);
+      const pixels = ctx.getImageData(0, 0, sample.width, sample.height).data;
+      let marks = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        if (Math.min(pixels[i], pixels[i + 1], pixels[i + 2]) < 220 && ++marks >= 32) return false;
+      }
+      return true;
+    };
     const frame = async () => {
       timer = null;
       if (!eligible() || frameBusy) return;
@@ -126,17 +171,32 @@
         const blob = await request("screen", null, heldTicket, heldEpoch);
         if (!blob || !current(heldTicket, heldEpoch)) return;
         const next = URL.createObjectURL(blob);
+        const firstFrame = !objectUrl;
         const previous = objectUrl;
-        image.src = next;
-        try { await image.decode(); }
-        catch (error) { URL.revokeObjectURL(next); throw error; }
-        if (!current(heldTicket, heldEpoch)) { URL.revokeObjectURL(next); return; }
-        objectUrl = next;
+        try {
+          const candidate = new Image();
+          candidate.src = next;
+          await candidate.decode();
+          if (!current(heldTicket, heldEpoch)) return;
+          if (isBlankFrame(candidate)) {
+            setReady(false);
+            image.hidden = true;
+            message("抖音登录页仍在加载，正在自动更新画面。", 2500);
+            return;
+          }
+          image.src = next;
+          objectUrl = next;
+        } finally {
+          if (objectUrl !== next) URL.revokeObjectURL(next);
+        }
         image.hidden = false;
+        if (firstFrame && document.body.classList.contains("login-browser") && window.matchMedia("(max-width: 700px)").matches) {
+          setZoom(true);
+        }
         if (previous) URL.revokeObjectURL(previous);
         failures = 0;
         setReady(true);
-        if (Date.now() >= statusUntil) message("点击或拖动窗口完成验证；输入密码或验证码前，先点击窗口里的输入框。");
+        if (Date.now() >= statusUntil && !panel.classList.contains("panning")) message("直接点击画面里的输入框打字，需要拖动验证时可直接拖动。");
       } catch (error) {
         if (current(heldTicket, heldEpoch)) {
           failures += 1;
@@ -148,7 +208,7 @@
         if (heldEpoch === epoch) panel.removeAttribute("aria-busy");
         if (eligible()) schedule(heldEpoch !== epoch ? 0 : failures
           ? Math.min(10000, 1500 * 2 ** (failures - 1))
-          : Date.now() - lastActivity < 10000 ? 1200 : 3000);
+          : !ready ? 800 : Date.now() - lastActivity < 10000 ? 1200 : 3000);
       }
     };
     const point = (event) => {
@@ -172,24 +232,42 @@
       finally { if (heldEpoch === epoch) moving = false; }
     };
     image.addEventListener("pointerdown", (event) => {
-      if (!eligible() || !ready || event.button !== 0) return;
+      if (!eligible() || !ready || !event.isPrimary || event.button !== 0) return;
       event.preventDefault();
+      image.setPointerCapture(event.pointerId);
+      if (panel.classList.contains("panning")) {
+        panStart = { x: event.clientX + viewport.scrollLeft, y: event.clientY + viewport.scrollTop };
+        return;
+      }
+      forgetFocus();
+      activeFocus = { editable: false };
       dragging = true;
       lastPoint = point(event);
-      image.setPointerCapture(event.pointerId);
       action({type: "pointer", phase: "down", ...lastPoint});
     });
     image.addEventListener("pointermove", (event) => {
+      if (!event.isPrimary) return;
+      if (panStart) {
+        viewport.scrollLeft = panStart.x - event.clientX;
+        viewport.scrollTop = panStart.y - event.clientY;
+        return;
+      }
       if (!dragging) return;
       lastPoint = point(event);
       pendingMove = lastPoint;
       move();
     });
     const release = (event) => {
+      if (!event.isPrimary) return;
+      panStart = null;
       if (!dragging) return;
       lastPoint = point(event);
       dragging = false;
       pendingMove = null;
+      // Focus synchronously within the touch gesture for mobile keyboards.
+      if (event.type === "pointerup" && document.body.classList.contains("login-browser")) {
+        input.focus({ preventScroll: true });
+      }
       action({type: "pointer", phase: "up", ...lastPoint});
     };
     image.addEventListener("pointerup", release);
@@ -209,42 +287,60 @@
       });
     };
     image.addEventListener("wheel", (event) => {
+      if (panel.classList.contains("panning")) return;
       if (!eligible() || !ready) return;
       event.preventDefault();
       pendingWheel = Math.max(-800, Math.min(800, pendingWheel + event.deltaY));
       if (!wheelTimer && !wheelSending) wheelTimer = setTimeout(flushWheel, 80);
     }, {passive: false});
-    send.addEventListener("click", async () => {
-      const text = input.value;
-      if (!text || send.disabled) return;
-      const heldEpoch = epoch;
-      textPending = true;
-      send.disabled = true;
+    // Only the focused proxy for this page receives keystrokes. The remote
+    // pointer result gates the queued edits, including fast typing on touch.
+    // Keep an edit attached to the click that preceded it. A fast tap on
+    // the next field must not discard characters already in the queue.
+    let activeFocus = null, composing = false;
+    const forgetFocus = () => {
+      activeFocus = null;
+      composing = false;
       input.value = "";
-      try {
-        if (await action({type: "text", text})) message("已输入到登录窗口，核对无误后再点窗口中的确认按钮。", 8000);
-      } catch { /* Never restore or replay sensitive input after a failed request. */ }
-      finally { if (heldEpoch === epoch) { textPending = false; send.disabled = !ready; } }
+    };
+    input.addEventListener("blur", forgetFocus);
+    window.addEventListener("blur", () => input.blur());
+    const typing = () => activeFocus && eligible() && ready && document.activeElement === input;
+    window.visualViewport?.addEventListener("resize", () => {
+      if (!typing() || !lastPoint || !image.naturalHeight) return;
+      const rect = image.getBoundingClientRect();
+      const y = rect.top + lastPoint.y * rect.height / image.naturalHeight;
+      const visible = window.visualViewport;
+      if (y > visible.offsetTop + visible.height - 44) window.scrollBy(0, y - visible.offsetTop - visible.height / 2);
+    });
+    const sendText = () => {
+      if (composing) return;
+      const text = input.value;
+      input.value = "";
+      if (!typing() || !text) return;
+      action({type: "text", text});
+    };
+    input.addEventListener("compositionstart", () => { composing = true; });
+    input.addEventListener("compositionend", () => { composing = false; sendText(); });
+    input.addEventListener("input", (event) => { if (!event.isComposing) sendText(); });
+    input.addEventListener("beforeinput", (event) => {
+      if (composing || event.isComposing || !typing()) return;
+      const key = {deleteContentBackward: "Backspace", deleteContentForward: "Delete", insertLineBreak: "Enter"}[event.inputType];
+      if (key) { event.preventDefault(); action({type: "key", key}); }
     });
     input.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); send.click(); }
-    });
-    keys.forEach((button) => button.addEventListener("click", () => action({type: "key", key: button.dataset.interactionKey})));
-    const expanded = (value) => {
-      panel.classList.toggle("interaction-expanded", value);
-      expand?.setAttribute("aria-expanded", String(value));
-      if (expand) expand.textContent = value ? "还原窗口" : "放大窗口";
-    };
-    expand?.addEventListener("click", () => expanded(!panel.classList.contains("interaction-expanded")));
-    panel.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && panel.classList.contains("interaction-expanded")) { expanded(false); expand?.focus(); }
+      if (composing || event.isComposing || !typing()) return;
+      const key = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a" ? "Control+A" : event.key;
+      if (!["Backspace", "Delete", "Enter", "Escape", "Control+A", "ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return;
+      event.preventDefault();
+      if (key !== "Enter" || !event.repeat) action({type: "key", key});
     });
     refresh?.addEventListener("click", () => { failures = 0; statusUntil = 0; schedule(); });
     const wake = () => {
       if (!visible()) return;
       if (!ticket()) {
         setReady(false);
-        message("先点“添加新账号”或“打开登录工作区”，轮到你后即可操作。");
+        message("正在等待登录工作区，分配后会自动显示画面。");
         return;
       }
       failures = 0;
@@ -254,7 +350,7 @@
     };
     panel.addEventListener("toggle", () => {
       if (panel.open) wake();
-      else { expanded(false); pause(); }
+      else pause();
     });
     let lastTicket = ticket();
     new MutationObserver(() => {
