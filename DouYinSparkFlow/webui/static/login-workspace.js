@@ -12,7 +12,6 @@
   if (startRequested) clearFragment();
   const enterManual = async () => {
     if (!manualRequested || checkingPort || handingOff || !canUseWorkspace() || !workspace.active || !workspace.ticket) return;
-    if (!location.origin || location.origin === "null") return;
     const heldTicket = workspace.ticket;
     const destination = new URL("/manual-login", location.origin);
     if (reviewing) destination.hash = "inspect";
@@ -115,7 +114,6 @@
         event.altKey || !pendingLogin()) return;
     const link = event.target.closest?.("a[href]");
     if (!link || link.hasAttribute("download") || (link.target && link.target !== "_self")) return;
-    if (!location.origin || location.origin === "null") return;
     const url = new URL(link.href, location.href);
     if (url.origin !== location.origin || !["/accounts", "/accounts/"].includes(url.pathname)) return;
     if (!window.confirm("本次登录尚未保存。现在去账号列表会关闭登录窗口，需要重新登录。确定放弃并离开吗？")) {

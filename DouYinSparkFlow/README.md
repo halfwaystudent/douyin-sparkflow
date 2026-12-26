@@ -28,7 +28,12 @@
 | `send_state.py` | 统一判定强确认、待核验和当日发送状态 | 1.9 KB |
 | `streak_state.py` | 目标状态机、在途租约与失败分类 | 59.1 KB |
 | `tasks.py` | **任务调度核心**（定时任务、状态管理） | 144.3 KB |
-| `patrol.py` | 发送前的账号、好友和群聊目标只读巡查 | 约 35 KB |
+| `patrol.py` | 手动检查账号、好友和群聊目标 | 约 35 KB |
+| `identity_security.py` | 身份安全和风险暂停状态 | 约 16 KB |
+| `unified_ledger.py` | 统一发送账本和尝试记录 | 约 12 KB |
+| `receipt_recheck.py` | 服务端回执延迟复核 | 约 32 KB |
+| `browser_capacity.py` | 浏览器并发容量控制 | 约 12 KB |
+| `session_check.py` | 核对当前登录身份、记录检查状态、恢复普通登录暂停 | 约 8 KB |
 | `unicode_casefold.mjs` | 生成的大小写折叠表（供 `protocol_sender.mjs` 匹配昵称） | 约 0.96 MB |
 
 > 表中大小会随开发变化，仅作规模参考。
@@ -61,7 +66,8 @@ webui/
     ├── dashboard.html  # 今日：进度、需处理目标、账号进度
     ├── send_console.html  # 发送明细：按账号查看目标结果
     ├── accounts.html   # 账号与目标好友
-    ├── login_workspace.html  # 扫码 / Cookie 登录抖音账号
+    ├── login_workspace.html  # 全屏手动登录抖音账号
+    ├── manual_login.html     # 全屏登录返回和保存页面
     ├── settings.html   # 设置（消息、发送窗口、运维、系统、Web 用户）
     └── logs.html       # 运行日志
 ```
@@ -126,7 +132,7 @@ python main.py
 **登录桌面服务**：
 ```bash
 python login_desktop_server.py
-# 启动登录桌面 API（用于扫码登录）
+# 启动登录桌面 API（用于全屏手动登录）
 ```
 
 ### Docker 容器运行
@@ -267,9 +273,12 @@ Web UI 提供以下 RESTful API 接口：
 
 ### 登录管理
 
-- `GET /api/login/qrcode` - 获取登录二维码
-- `GET /api/login/status` - 检查登录状态
-- `POST /api/login/logout` - 登出账号
+- `POST /login-desktop/open` 申请登录工作区
+- `GET /manual-login` 打开当前会话的全屏登录页
+- `GET /login-desktop/status` 检查登录状态
+- `GET /api/identity-security` 查看账号身份安全状态
+- `POST /api/send/test` 执行单目标行内测试发送
+- `POST /login-desktop/save` 核对账号后手动保存
 
 ### 消息发送
 
@@ -285,11 +294,9 @@ Web UI 提供以下 RESTful API 接口：
 ### 1. 登录流程
 
 ```
-用户扫码 → browser.py 打开登录页
-       → login.py 生成二维码
-       → 用户扫码确认
-       → 保存登录态到 state/
-       → 返回登录成功
+全屏手动登录 → 在抖音页面完成登录和验证
+             → 自动返回控制台，核对账号并手动保存
+             → 保存成功后进入账号列表
 ```
 
 ### 2. 好友列表刷新
@@ -318,7 +325,9 @@ Web UI 提供以下 RESTful API 接口：
 
 `tasks.py` 是核心调度器，负责：
 
-- ⏰ 定时检查发送窗口
+- ⏰ 按分钟调度发送窗口
+- 🧾 写入统一账本并按需复核服务端回执
+- 🚦 风险码 8610/8101 自动暂停受影响账号
 - 🔄 循环遍历所有账号
 - 📊 统计发送成功/失败
 - 🛡️ 失败保护（冷却机制）
@@ -354,7 +363,7 @@ tail -f logs/app.log
 
 ### 常见问题
 
-**Q: 登录二维码不显示？**  
+**Q: 全屏登录页不显示？**
 A: 检查 `login_desktop_server.py` 是否正常运行，端口 18090 是否被占用。
 
 **Q: 浏览器启动失败？**  

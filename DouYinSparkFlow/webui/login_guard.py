@@ -88,14 +88,10 @@ class LoginThrottle:
         """True when a new pair entry may be added (evicting if needed)."""
         if len(self._pairs) < MAX_KEYS:
             return True
-        evict_key = None
-        for key in self._pairs:
+        for key in list(self._pairs):
             if self._pairs[key]["locked_until"] is None:
-                evict_key = key
-                break
-        if evict_key is not None:
-            del self._pairs[evict_key]
-            return True
+                del self._pairs[key]
+                return True
         return False  # every entry is an active lock: never evict one
 
     def _user_room(self, now):
@@ -108,15 +104,11 @@ class LoginThrottle:
         """
         if len(self._users) < MAX_KEYS:
             return True
-        evict_key = None
-        for key in self._users:
+        for key in list(self._users):
             entry = self._users[key]
             if not self._live_user(entry, now) or len(entry["failures"]) < USER_SLOW_AFTER:
-                evict_key = key
-                break
-        if evict_key is not None:
-            del self._users[evict_key]
-            return True
+                del self._users[key]
+                return True
         return False
 
     def _user_wait(self, user, now):

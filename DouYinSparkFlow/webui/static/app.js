@@ -138,16 +138,40 @@
   const systemDark = window.matchMedia
     ? window.matchMedia("(prefers-color-scheme: dark)")
     : null;
-  const systemTheme = () => (systemDark && systemDark.matches ? "dark" : "light");
-  const applySystem = () => {
-    root.dataset.theme = systemTheme();
-    try { localStorage.removeItem(storageKey); } catch (e) {}
+
+  const storedTheme = () => {
+    try {
+      const value = localStorage.getItem(storageKey);
+      return value === "light" || value === "dark" ? value : null;
+    } catch {
+      return null;
+    }
   };
-  applySystem();
-  if (systemDark) {
-    if (typeof systemDark.addEventListener === "function") systemDark.addEventListener("change", applySystem);
-    else if (typeof systemDark.addListener === "function") systemDark.addListener(applySystem);
-  }
+
+  const systemTheme = () => (systemDark && systemDark.matches ? "dark" : "light");
+
+  const applyTheme = (theme) => {
+    root.dataset.theme = theme === "dark" ? "dark" : "light";
+  };
+
+  // The <head> script already applied this before first paint; repeat it here
+  // so pages without that script still end up consistent.
+  applyTheme(storedTheme() || systemTheme());
+  // Until the user picks a theme explicitly, keep following the system.
+  systemDark?.addEventListener?.("change", () => {
+    if (!storedTheme()) applyTheme(systemTheme());
+  });
+  document.querySelectorAll("[data-theme-toggle]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const next = root.dataset.theme === "dark" ? "light" : "dark";
+      applyTheme(next);
+      try {
+        localStorage.setItem(storageKey, next);
+      } catch {
+        // The active page can still switch themes when storage is unavailable.
+      }
+    });
+  });
 })();
 
 (() => {
@@ -233,12 +257,7 @@
     dialog.close();
     if (form) {
       window.dispatchEvent(new Event("sparkflow:leave-approved"));
-      const ev = new CustomEvent("sparkflow:form-confirmed", {
-        detail: { form },
-        cancelable: true,
-      });
-      window.dispatchEvent(ev);
-      if (!ev.defaultPrevented) HTMLFormElement.prototype.submit.call(form);
+      HTMLFormElement.prototype.submit.call(form);
     } else if (href) {
       window.dispatchEvent(new Event("sparkflow:leave-approved"));
       window.location.assign(href);
@@ -574,7 +593,6 @@
   if (startRequested) clearFragment();
   const enterManual = async () => {
     if (!manualRequested || checkingPort || handingOff || !canUseWorkspace() || !workspace.active || !workspace.ticket) return;
-    if (!location.origin || location.origin === "null") return;
     const heldTicket = workspace.ticket;
     const destination = new URL("/manual-login", location.origin);
     if (reviewing) destination.hash = "inspect";
@@ -677,7 +695,6 @@
         event.altKey || !pendingLogin()) return;
     const link = event.target.closest?.("a[href]");
     if (!link || link.hasAttribute("download") || (link.target && link.target !== "_self")) return;
-    if (!location.origin || location.origin === "null") return;
     const url = new URL(link.href, location.href);
     if (url.origin !== location.origin || !["/accounts", "/accounts/"].includes(url.pathname)) return;
     if (!window.confirm("本次登录尚未保存。现在去账号列表会关闭登录窗口，需要重新登录。确定放弃并离开吗？")) {
@@ -1389,10 +1406,6 @@
     try { return JSON.parse(document.getElementById(id)?.textContent || JSON.stringify(fallback)); }
     catch { return fallback; }
   };
-  const cleanPickerLabel = (value) => {
-    const s = String(value || '').replace(/[\uE000-\uF8FF\u{F0000}-\u{10FFFF}\uFFFD\u200B\uFEFF]/gu, '').trim();
-    return s || (value ? '好友(表情昵称)' : '');
-  };
   const delay = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
 
   const refreshController = ({ button, status, url, csrf, apply, progress, autoCheck = true }) => {
@@ -1672,15 +1685,6 @@
       const list = picker.querySelector(".friend-picker-list");
       const summary = picker.querySelector(".friend-picker-summary");
       let friends = parseJson(`friends-cache-${recordKey}`);
-      let labelByKey = Object.create(null);
-      const applyLabels = (items) => {
-        labelByKey = Object.create(null);
-        if (Array.isArray(items)) {
-          for (const it of items) {
-            if (it && typeof it.key === "string") labelByKey[it.key] = String(it.label || it.key);
-          }
-        }
-      };
       const isGroupTarget = (value) => /^群聊[:：]/.test(String(value || "").trim());
       let selected = new Set(parseJson(`selected-targets-${recordKey}`).filter((target) => !isGroupTarget(target)));
       let lastRender = "", searchTimer = null, visibleCount = 100;
@@ -1711,7 +1715,7 @@
           const label = document.createElement("label");
           label.className = `friend-option${selected.has(name) ? " selected" : ""}`;
           const text = document.createElement("span");
-          text.textContent = labelByKey[name] || cleanPickerLabel(name);
+          text.textContent = name;
           const checkbox = document.createElement("input");
           checkbox.type = "checkbox";
           checkbox.checked = selected.has(name);
@@ -1746,14 +1750,13 @@
         apply: (job) => {
           finishCache();
           friends = job.friends || friends;
-          applyLabels(job.friendItems);
           picker.dispatchEvent(new CustomEvent("friend-bindings", {bubbles: true, detail: job.identity?.bindings}));
           render();
         },
         progress: (job) => job.stage === "collecting" ? `正在读取好友列表…已采集 ${job.collected || 0} 个` : "正在启动并读取好友列表…",
         autoCheck,
       });
-      finishCache = mountCache(picker, (data) => { friends = data.friends || []; applyLabels(data.friendItems); render(); });
+      finishCache = mountCache(picker, (data) => { friends = data.friends || []; render(); });
       return refresh;
     };
     picker.refreshFriends = () => initialize(false)(true);
