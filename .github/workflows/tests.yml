@@ -27,6 +27,7 @@ jobs:
         # 3.10 is what the Playwright Docker image (jammy) ships and what the
         # server runs; 3.11 catches anything newer-only.
         python-version: ["3.10", "3.11"]
+        shard: [0, 1, 2, 3]
     defaults:
       run:
         working-directory: DouYinSparkFlow
@@ -48,7 +49,8 @@ jobs:
       - name: Install offline Chromium fixture runtime
         run: python -m playwright install --with-deps chromium
       - name: Run unit tests
-        run: python -m pytest -q --timeout=90 tests
+        # Keep each module together so its fixtures run in a single process.
+        run: python -m pytest -q --timeout=90 tests --shard-index=${{ matrix.shard }} --shard-count=4 --durations=20
       - name: Byte-compile the application
         run: python -m compileall -q core webui utils scripts main.py login_desktop_server.py
 
