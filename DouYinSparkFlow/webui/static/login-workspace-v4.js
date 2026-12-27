@@ -19,7 +19,8 @@
   let qrAbort = null;
   let qrTimer = null;
   let qrObjectUrl = '';
-  let qrLoading = false;
+  let qrTicket = '';
+  let refreshing = null;
   let stopped = false;
 
   const isActive = () => root.dataset.workspaceActive === '1' && Boolean(root.dataset.workspaceTicket);
@@ -34,7 +35,13 @@
   };
 
   const syncWorkspaceUI = () => {
-    const active = isActive();
+    const active = !stopped && isActive();
+    const nextTicket = active ? ticket() : '';
+    if (nextTicket !== qrTicket) {
+      stopQrLoop();
+      clearQrImage();
+      qrTicket = nextTicket;
+    }
     page.classList.toggle('workspace-active', active);
     page.querySelectorAll('[data-when-active]').forEach((el) => { el.hidden = !active; });
     page.querySelectorAll('[data-when-inactive]').forEach((el) => { el.hidden = active; });
@@ -44,8 +51,8 @@
       portLabel.textContent = manualPort ? `HTTPS :${manualPort}` : '与控制台同端口';
     }
     if (!active) stopQrLoop();
-    else if (mode === 'qr' && !qrLoading && !qrObjectUrl) scheduleQr(200);
-    if (refreshBtn) refreshBtn.disabled = !active;
+    else if (mode === 'qr' && !qrAbort && !refreshing && !qrObjectUrl && qrTimer === null) scheduleQr(200);
+    if (refreshBtn) refreshBtn.disabled = !active || Boolean(refreshing);
     updateHint();
   };
 
@@ -66,29 +73,41 @@
     clearTimeout(qrTimer);
     qrTimer = setTimeout(loadQr, delay);
   }
+  function clearQrImage() {
+    if (qrObjectUrl) URL.revokeObjectURL(qrObjectUrl);
+    qrObjectUrl = '';
+    if (qrImg) { qrImg.hidden = true; qrImg.removeAttribute('src'); }
+    if (qrStatus) { qrStatus.hidden = false; qrStatus.textContent = '正在读取二维码…'; }
+  }
   function stopQrLoop() {
     clearTimeout(qrTimer);
     qrTimer = null;
     if (qrAbort) { qrAbort.abort(); qrAbort = null; }
+    if (refreshing) {
+      refreshing.abort();
+      refreshing = null;
+      if (refreshLabel) refreshLabel.textContent = mode === 'qr' ? '刷新二维码' : '更新画面';
+    }
   }
   async function loadQr() {
     qrTimer = null;
-    if (stopped || qrLoading || !isActive() || mode !== 'qr' || document.visibilityState !== 'visible') return;
-    qrLoading = true;
+    if (stopped || qrAbort || refreshing || !isActive() || mode !== 'qr' || document.visibilityState !== 'visible') return;
     const controller = new AbortController();
     qrAbort = controller;
+    const requestedTicket = ticket();
+    const current = () => qrAbort === controller && isActive() && requestedTicket === ticket();
     let retryDelay = 3500;
     try {
       const res = await fetch('/login-desktop/qr', {
         credentials: 'same-origin',
         cache: 'no-store',
-        headers: { 'X-SparkFlow-Workspace': ticket() },
+        headers: { 'X-SparkFlow-Workspace': requestedTicket },
         signal: controller.signal,
       });
       const ctype = res.headers.get('content-type') || '';
       if (ctype.includes('image/png') && res.ok) {
         const blob = await res.blob();
-        if (controller.signal.aborted || !isActive()) return;
+        if (!current()) return;
         const nextUrl = URL.createObjectURL(blob);
         if (qrObjectUrl) URL.revokeObjectURL(qrObjectUrl);
         qrObjectUrl = nextUrl;
@@ -97,6 +116,8 @@
         retryDelay = 15000;
       } else {
         const data = await res.json().catch(() => ({}));
+        if (!current()) return;
+        clearQrImage();
         if (qrStatus) {
           qrStatus.hidden = false;
           qrStatus.textContent = data.message || (data.state === 'starting' ? '二维码正在生成，请稍候…' : data.retryable ? '登录页正在准备二维码…' : '二维码暂不可用，可切换完整画面操作');
@@ -105,65 +126,51 @@
         if (res.status === 423) { stopQrLoop(); return; }
       }
     } catch (err) {
-      if (err.name === 'AbortError') { qrLoading = false; return; }
+      if (!current() || err.name === 'AbortError') return;
       if (qrStatus) { qrStatus.hidden = false; qrStatus.textContent = '二维码读取超时，正在自动重试…'; }
       retryDelay = 5000;
     } finally {
-      qrLoading = false;
       if (qrAbort === controller) qrAbort = null;
     }
     if (!stopped && isActive() && mode === 'qr') scheduleQr(retryDelay);
   }
 
   refreshBtn?.addEventListener('click', async () => {
-    if (!isActive()) return;
+    if (!isActive() || refreshing) return;
     if (mode === 'screen') {
       page.querySelector('[data-interaction-refresh]')?.click();
       return;
     }
+    stopQrLoop();
+    clearQrImage();
+    const controller = new AbortController();
+    refreshing = controller;
+    const deadline = setTimeout(() => controller.abort(), 95000);
     refreshBtn.disabled = true;
-    const original = refreshLabel ? refreshLabel.textContent : '';
     if (refreshLabel) refreshLabel.textContent = '正在刷新…';
     try {
-      stopQrLoop();
       const form = new FormData();
       form.set('csrf_token', csrf);
       form.set('ticket', ticket());
-      await fetch('/login-desktop/qr/refresh', { method: 'POST', body: form, credentials: 'same-origin', cache: 'no-store' });
+      const response = await fetch('/login-desktop/qr/refresh', {
+        method: 'POST', body: form, credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
+      });
+      if (refreshing !== controller) return;
+      if (!response.ok) throw new Error('Refresh failed');
       if (qrStatus) { qrStatus.hidden = false; qrStatus.textContent = '正在获取新二维码…'; }
       scheduleQr(500);
     } catch {
-      if (qrStatus) { qrStatus.hidden = false; qrStatus.textContent = '刷新请求未完成，请再试一次或切换完整画面操作。'; }
+      if (refreshing !== controller) return;
+      if (qrStatus) { qrStatus.hidden = false; qrStatus.textContent = controller.signal.aborted ? '刷新超时，请重试。' : '刷新请求未完成，请再试一次或切换完整画面操作。'; }
       scheduleQr(3000);
     } finally {
-      refreshBtn.disabled = false;
-      if (refreshLabel) refreshLabel.textContent = original || '刷新二维码';
-    }
-  });
-
-  page.querySelectorAll('[data-inline-start]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      if (btn.disabled) return;
-      btn.disabled = true;
-      const label = btn.querySelector('span') || btn;
-      const old = label.textContent;
-      label.textContent = '正在启动登录环境…';
-      const form = new FormData();
-      form.set('csrf_token', csrf);
-      if (btn.dataset.reloginUniqueId) form.set('relogin_unique_id', btn.dataset.reloginUniqueId);
-      if (btn.dataset.reloginAccountRef) form.set('relogin_account_ref', btn.dataset.reloginAccountRef);
-      if (btn.dataset.loginGeneration) form.set('login_generation', btn.dataset.loginGeneration);
-      try {
-        await fetch('/login-desktop/open', { method: 'POST', body: form, credentials: 'same-origin', cache: 'no-store' });
-        document.dispatchEvent(new Event('visibilitychange'));
-        setTimeout(() => document.dispatchEvent(new Event('visibilitychange')), 1200);
-        setTimeout(syncWorkspaceUI, 1600);
-      } catch {
-        label.textContent = '启动失败，点击重试';
-      } finally {
-        setTimeout(() => { btn.disabled = false; label.textContent = old; }, 2500);
+      clearTimeout(deadline);
+      if (refreshing === controller) {
+        refreshing = null;
+        refreshBtn.disabled = !isActive();
+        if (refreshLabel) refreshLabel.textContent = '刷新二维码';
       }
-    });
+    }
   });
 
   openPortBtn?.addEventListener('click', () => {
@@ -192,8 +199,12 @@
   });
   window.addEventListener('pagehide', () => {
     stopped = true;
-    stopQrLoop();
-    if (qrObjectUrl) URL.revokeObjectURL(qrObjectUrl);
+    syncWorkspaceUI();
+  });
+  window.addEventListener('pageshow', (event) => {
+    if (!event.persisted) return;
+    stopped = false;
+    syncWorkspaceUI();
   });
 
   const runtime = document.getElementById('login-desktop-runtime-state');

@@ -188,12 +188,16 @@ class VerificationShownOnPagesTests(unittest.TestCase):
             "login_verification": {"state": "verifying"},
             "cookies": [{"name": "sessionid", "value": "synthetic"}],
         })["label"])
-        for label in ("登录态未能验证", "需重新登录"):
-            self.assertIn(label, accounts)
-        for name in ("dashboard.html", "send_console.html"):
-            page = (templates / name).read_text(encoding="utf-8")
-            self.assertIn("login_verification_state", page)
-            self.assertIn("登录态验证中", page)
+        self.assertIn("session.label", accounts)
+        with patch.object(app_module.account_identity, "account_uid", return_value="1001"):
+            for state, label, action in [("unverified", "登录待验证", "retry"), ("login_required", "登录失效", "relogin")]:
+                view = app_module.session_check.session_view(dict(ACCOUNT, login_verification={"state": state}))
+                self.assertEqual(label, view["label"])
+                self.assertTrue(view[action])
+        page = (templates / "send_console.html").read_text(encoding="utf-8")
+        self.assertIn("login_verification_state", page)
+        self.assertIn("登录态验证中", page)
+        self.assertIn("登录态未能验证", page)
         ops = (Path(app_module.__file__).parent / "ops.py").read_text(encoding="utf-8")
         self.assertIn('"login_verification_state":', ops)
 

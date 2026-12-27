@@ -19,6 +19,7 @@ services:
       - ./proxy/config.yaml:/root/.config/mihomo/config.yaml:ro
 
   web:
+    init: true
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
@@ -42,6 +43,8 @@ services:
       - proxy
       - login-desktop
     environment:
+      SPARKFLOW_BROWSER_CAPACITY: ${SPARKFLOW_BROWSER_CAPACITY:-0}
+      SPARKFLOW_BROWSER_CAPACITY_DIR: /opt/douyin-sparkflow/state/browser-profiles/.browser-capacity
       SPARKFLOW_FINGERPRINT_BROWSER_ENABLED: "0"
       SPARKFLOW_LOGIN_PROFILE_CONTINUITY: "1"
       TZ: ${TZ:-Asia/Shanghai}
@@ -94,6 +97,8 @@ services:
     depends_on:
       - proxy
     environment:
+      SPARKFLOW_BROWSER_CAPACITY: ${SPARKFLOW_BROWSER_CAPACITY:-0}
+      SPARKFLOW_BROWSER_CAPACITY_DIR: /opt/douyin-sparkflow/state/browser-profiles/.browser-capacity
       SPARKFLOW_FINGERPRINT_BROWSER_ENABLED: "0"
       TZ: ${TZ:-Asia/Shanghai}
       DISPLAY: :99
@@ -128,6 +133,7 @@ services:
       - ./DouYinSparkFlow/logs/browser-account-locks:/app/logs/browser-account-locks
 
   scheduler:
+    init: true
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
@@ -138,6 +144,8 @@ services:
     depends_on:
       - proxy
     environment:
+      SPARKFLOW_BROWSER_CAPACITY: ${SPARKFLOW_BROWSER_CAPACITY:-0}
+      SPARKFLOW_BROWSER_CAPACITY_DIR: /opt/douyin-sparkflow/state/browser-profiles/.browser-capacity
       SPARKFLOW_FINGERPRINT_BROWSER_ENABLED: "0"
       TZ: ${TZ:-Asia/Shanghai}
       SPARKFLOW_STORAGE_KEY_FILE: ${SPARKFLOW_STORAGE_KEY_FILE:-}
@@ -151,6 +159,7 @@ services:
       - ./state/keys:/run/storage-key:ro
 
   task:
+    init: true
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
@@ -160,6 +169,8 @@ services:
     depends_on:
       - proxy
     environment:
+      SPARKFLOW_BROWSER_CAPACITY: ${SPARKFLOW_BROWSER_CAPACITY:-0}
+      SPARKFLOW_BROWSER_CAPACITY_DIR: /opt/douyin-sparkflow/state/browser-profiles/.browser-capacity
       SPARKFLOW_FINGERPRINT_BROWSER_ENABLED: "0"
       TZ: ${TZ:-Asia/Shanghai}
       SPARKFLOW_STORAGE_KEY_FILE: ${SPARKFLOW_STORAGE_KEY_FILE:-}

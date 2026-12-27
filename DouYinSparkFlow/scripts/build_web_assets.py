@@ -18,5 +18,5 @@ if __name__ == "__main__":
     directory = Path(__file__).resolve().parents[1] / "webui/static"
     source = (directory / "app.js").read_text(encoding="utf-8")
     for name, content in split_scripts(source).items():
-        (directory / name).write_text(content, encoding="utf-8")
+        (directory / name).write_text(content, encoding="utf-8", newline="\n")
         print("{}: {} bytes".format(name, len(content.encode("utf-8"))))

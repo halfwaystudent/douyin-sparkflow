@@ -2,11 +2,13 @@
 import json
 import re
 import unittest
+from unittest.mock import patch
 from playwright.async_api import async_playwright
 from core import personal_streak
 from tests import test_shared_security as fixtures
 
 
+@patch.dict("os.environ", {"SPARKFLOW_UNIFIED_SCHEDULE": "1"})
 class PersonalEndTimeControlTests(unittest.TestCase):
     def setUp(self):
         self.fixture = fixtures.SharedConsoleTests()

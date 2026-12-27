@@ -1,3 +1,4 @@
+from datetime import datetime
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -93,6 +94,8 @@ class RedesignedPagesTests(unittest.TestCase):
             # Never touch the real account store from these rendering tests.
             patch.object(app_module, "get_userData", return_value=[dict(item) for item in ACCOUNTS]),
             patch.object(app_module, "get_visible_accounts", side_effect=_visible),
+            patch("core.flame_sync.maybe_auto_sync", return_value={}),
+            patch("webui.ops.get_send_console_snapshot", side_effect=lambda *a, **kw: _snapshot()["send_console"]),
             patch.object(app_module, "get_ops_snapshot", side_effect=lambda **_: _snapshot()),
             patch.object(app_module, "get_config", return_value={
                 "messageTemplate": "续火花",
@@ -100,7 +103,10 @@ class RedesignedPagesTests(unittest.TestCase):
                                  "messageIntervalSecondsMin": 45, "messageIntervalSecondsMax": 150},
             }),
             patch.object(app_module, "get_web_users", return_value=[]),
-            patch("core.personal_streak.preferences", return_value={"enabled": False, "time": "18:00", "timezone": "Asia/Shanghai", "messages": [], "next_run_at": ""}),
+            patch("core.personal_streak.preferences", return_value={
+                "enabled": False, "time": "18:00", "end_time": "20:00",
+                "timezone": "Asia/Shanghai", "messages": [], "next_run_at": "",
+            }),
         ]
         for item in patches:
             item.start()
@@ -120,7 +126,7 @@ class RedesignedPagesTests(unittest.TestCase):
     def test_every_page_renders_for_an_admin(self):
         self._as(ADMIN)
         for path, marker in (
-            ("/", "今天还有 2 个目标未确认发送"),
+            ("/", "有 1 个目标需要处理"),
             ("/ops/send-console", "账号明细"),
             ("/accounts", "friend-picker"),
             ("/login-workspace", 'id="login-desktop-controls"'),
@@ -166,7 +172,8 @@ class RedesignedPagesTests(unittest.TestCase):
     def test_relogin_preselects_only_a_visible_account(self):
         self._as(FRIEND)
         page = self._get("/login-workspace?relogin_ref=ref-1&generation=generation-ref-1").text
-        self.assertIn('class="button button-primary login-desktop-open" type="button" data-relogin-unique-id="1001"', page)
+        self.assertIn('data-inline-start data-relogin-unique-id="1001"', page)
+        self.assertIn('data-browser-open', page)
         self.assertIn('class="button button-soft login-desktop-save" type="button" data-relogin-unique-id="1001"', page)
         self.assertIn('data-relogin-account-ref="ref-1"', page)
         self.assertIn('data-login-generation="generation-ref-1"', page)
@@ -178,12 +185,12 @@ class RedesignedPagesTests(unittest.TestCase):
     def test_accounts_page_links_relogin_to_the_login_page(self):
         self._as(ADMIN)
         page = self._get("/accounts").text
-        self.assertIn('href="/login-workspace?relogin_ref=ref-1&amp;generation=generation-ref-1"', page)
+        self.assertIn('href="/login-workspace?relogin_ref=ref-1&amp;generation=generation-ref-1#start"', page)
         # Only the login page hosts the workspace controls.
         self.assertNotIn("login-desktop-controls", page)
         self.assertNotIn("login-desktop-controls", self._get("/").text)
 
-    def test_accounts_page_shows_a_normal_patrol_pill_and_every_group_row(self):
+    def test_accounts_page_shows_patrol_conclusion_and_every_group_row(self):
         self._as(ADMIN)
         original = ACCOUNTS[0].get("patrol")
         ACCOUNTS[0]["patrol"] = {
@@ -204,21 +211,20 @@ class RedesignedPagesTests(unittest.TestCase):
 
         page = self._get("/accounts").text
 
-        self.assertIn('data-patrol-pill="ok">巡查正常</span>', page)
+        self.assertIn('data-patrol-conclusion="ok">正常</span>', page)
         for label in ("群聊：已找到", "新群名", "群聊：缺失", "群聊：未核对", "群聊：重名"):
             with self.subTest(label=label):
                 self.assertIn(label, page)
 
-    def test_accounts_page_collapses_disabled_accounts_after_enabled_ones(self):
+    def test_accounts_page_lists_disabled_accounts_after_enabled_ones(self):
         self._as(ADMIN)
         page = self._get("/accounts").text
-
-        self.assertIn('<details class="disabled-accounts fold">', page)
-        self.assertIn("已停用账号（1）", page)
-        disabled_section = page[page.index('<details class="disabled-accounts fold">'):]
-        self.assertIn('id="account-1002"', disabled_section)
-        self.assertNotIn('id="account-1001"', disabled_section)
-        self.assertLess(page.index('id="account-1001"'), page.index('<details class="disabled-accounts fold">'))
+        enabled = page.index('data-acct-select="ref-1"')
+        disabled = page.index('data-acct-select="ref-2"')
+        self.assertLess(enabled, disabled)
+        self.assertNotIn("已停用", page[enabled:page.index("</button>", enabled)])
+        self.assertIn("已停用", page[disabled:page.index("</button>", disabled)])
+        self.assertLess(page.index('data-acct-panel="ref-1"'), page.index('data-acct-panel="ref-2"'))
 
     def test_send_console_filters_by_status_account_and_target_name(self):
         self._as(ADMIN)
@@ -281,9 +287,9 @@ class RedesignedPagesTests(unittest.TestCase):
         self.assertIn('name="group_targets"', page)
         self.assertIn('data-group-targets="true"', page)
         self.assertIn("同名会话", page)
-        self.assertIn("保存时会统一为“群聊：群名称”", page)
-        self.assertIn("同名好友与群聊可以同时保留", page)
-        self.assertIn("不代表群火花已成功", page)
+        self.assertIn("群名重复时会拒绝发送", page)
+        self.assertIn("好友与群聊分别保存", page)
+        self.assertIn("群火花状态请以发送明细为准", page)
         self.assertIn("const isGroupTarget", script)
         # Typing in the group box must not be rewritten mid-input (it used to
         # drop newlines); the server normalizes group targets on save.
@@ -343,14 +349,16 @@ class RedesignedPagesTests(unittest.TestCase):
     def test_unused_stylesheet_is_gone(self):
         self.assertFalse((Path(app_module.STATIC_DIR) / "styles.css").exists())
 
-    def test_resend_all_stays_disabled_with_nothing_to_send(self):
-        # The overview poll re-enables plain "disable while running" buttons; tie this one to the total.
-        for name in ("dashboard.html", "settings.html"):
-            page = (Path(app_module.TEMPLATES_DIR) / name).read_text(encoding="utf-8")
-            form = page[page.index('action="/ops/run-now"'):]
-            button = form[form.index("<button"): form.index(">", form.index("<button"))]
-            with self.subTest(page=name):
-                self.assertIn('data-action-count-source="total"', button)
+    def test_bulk_send_stays_disabled_with_nothing_to_send(self):
+        self._as(ADMIN)
+        with patch("webui.ops.get_send_console_snapshot", return_value={"summary": {}, "accounts": []}), \
+                patch("webui.v3view.tasks.manual_send_bucket", return_value="confirmed"):
+            for path in ("/", "/settings"):
+                with self.subTest(path=path):
+                    page = self._get(path).text
+                    self.assertNotIn('action="/ops/run-now"', page)
+                    form = page.split('action="/ops/run-unsent"', 1)[1].split("</form>", 1)[0]
+                    self.assertIn("disabled", form.split("<button", 1)[1].split(">", 1)[0])
 
     def test_wide_screens_center_the_page(self):
         css = (Path(app_module.STATIC_DIR) / "app.css").read_text(encoding="utf-8")
@@ -359,15 +367,14 @@ class RedesignedPagesTests(unittest.TestCase):
         self.assertIn("max-width: 1520px", rule)
         self.assertIn("margin-inline: auto", rule)
 
-    def test_timeline_marks_the_current_hour(self):
-        # nowDisplay is "%m-%d %H:%M" in ops.py; the hour must still be found.
+    def test_timeline_marks_the_current_minute_in_the_send_window(self):
         self._as(ADMIN)
-        with patch.dict(app_module.templates.env.globals,
-                        {"schedule_window_state": lambda: {"enabled": True, "startHour": 10, "endHour": 18}}):
+        with patch("webui.v3view.datetime", wraps=datetime) as clock:
+            clock.now.side_effect = lambda tz: datetime(2026, 10, 3, 14, 40, tzinfo=tz)
             page = self._get("/").text
-        self.assertIn('<span class="now" title="14:00">', page)
-        self.assertIn('<span class="done" title="13:00">', page)
-        self.assertIn('<span class="" title="15:00">', page)
+        self.assertIn('10:00 – 18:00', page)
+        self.assertIn('class="v3-rail-fill" style="width: 58.33%"', page)
+        self.assertIn('class="v3-rail-now" style="left: 58.33%"><span>14:40</span>', page)
 
     def test_focus_ring_is_not_hidden_by_component_shadows(self):
         css = (Path(app_module.STATIC_DIR) / "app.css").read_text(encoding="utf-8")

@@ -1,11 +1,11 @@
 (() => {
-  const cleanPickerLabel = (value) => {
-    const s = String(value || '').replace(/[\uE000-\uF8FF\u{F0000}-\u{10FFFF}\uFFFD\u200B\uFEFF]/gu, '').trim();
-    return s || (value ? '好友(表情昵称)' : '');
-  };
   const parseJson = (id, fallback = []) => {
     try { return JSON.parse(document.getElementById(id)?.textContent || JSON.stringify(fallback)); }
     catch { return fallback; }
+  };
+  const cleanPickerLabel = (value) => {
+    const s = String(value || '').replace(/[\uE000-\uF8FF\u{F0000}-\u{10FFFF}\uFFFD\u200B\uFEFF]/gu, '').trim();
+    return s || (value ? '好友(表情昵称)' : '');
   };
   const delay = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
 

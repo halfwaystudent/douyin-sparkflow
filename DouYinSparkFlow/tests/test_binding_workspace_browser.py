@@ -42,9 +42,9 @@ class BindingWorkspaceBrowserTests(unittest.IsolatedAsyncioTestCase):
             if (url.endsWith('/close')) return respond({ok:true,workspace:closed});
             if (url.endsWith('/save')) return respond({ok:true,workspace:closed,verification:'pending',account:{account_ref:'a1',unique_id:'111',username:'本人'}});
             if (url.endsWith('/open')) return respond({ok:true,state:'active',workspace:active});
-            if (url.endsWith('/workspace-status') && window.recoveryMode) return respond({ok:true,workspace:closed});
+            if (url.endsWith('/status') && window.recoveryMode) return respond({ok:true,workspace:closed});
             if (url.includes('/accounts/binding-status')) return respond({ok:true,accounts:[]});
-            return respond({ok:true,workspace:active});
+            return respond({ok:true,workspace:active,logged_in:true,username:"本人"});
           };
         }""")
         await self.page.add_script_tag(path=str(SCRIPT))
@@ -66,7 +66,8 @@ class BindingWorkspaceBrowserTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_recovery_preserves_explicit_relogin_target(self):
         await self.page.evaluate("recoveryMode=true; const button=document.querySelector('[data-recover-login-workspace]');button.hidden=false;button.click()")
-        await self.page.clock.run_for(5001)
+        await self.page.wait_for_function("document.getElementById('login-desktop-controls').dataset.workspaceActive==='0'")
+        await self.page.locator(".login-desktop-open").click()
         await self.page.wait_for_function("requests.some(item=>item.url.endsWith('/open'))")
         fields = await self.page.evaluate("requests.find(item=>item.url.endsWith('/open')).fields")
         self.assertEqual("relogin", fields["mode"])
@@ -86,7 +87,7 @@ class BindingWorkspaceBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_uncertain_save_result_requires_review_before_resubmitting(self):
         await self.page.evaluate("timeoutSave=true")
         await self.page.locator(".login-desktop-save").click()
-        await self.page.clock.run_for(120001)
+        await self.page.clock.run_for(193000)
         await self.page.wait_for_function("!document.querySelector('[data-binding-result]').hidden")
         self.assertIn("保存结果待核对", await self.page.locator("[data-binding-result-title]").inner_text())
         self.assertTrue(await self.page.locator(".login-desktop-save").is_disabled())

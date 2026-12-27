@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from playwright.sync_api import sync_playwright
 
+from core import personal_streak
 from tests import test_webui_pages as fixtures
 from webui import app as app_module
 
@@ -35,8 +36,15 @@ class MobileLayoutTests(unittest.TestCase):
         accounts[0]["username"] = "很长的账号昵称_" + "long-account-name" * 5
         accounts[0]["cookies"] = [{"name": "sessionid", "value": "offline-fixture"}]
         web_users = [{"username": "shared-user-" + "x" * 45, "enabled": True, "account_refs": ["ref-1"]}]
+
+        def options(principal):
+            visible = fixtures._visible(principal)
+            return personal_streak._account_options({}, "fixture", visible,
+                                                    {row["account_ref"]: "fixture" for row in visible})
+
         with (
             patch.object(fixtures, "ACCOUNTS", accounts),
+            patch.object(personal_streak, "account_options", side_effect=options),
             patch.object(app_module, "get_userData", return_value=accounts),
             patch.object(app_module, "get_web_users", return_value=web_users),
             patch.object(app_module, "get_overview_snapshot", return_value={}),
@@ -49,9 +57,16 @@ class MobileLayoutTests(unittest.TestCase):
                 ):
                     page = self.browser.new_page()
                     self.addCleanup(page.close)
+                    route_errors = []
 
                     def respond(route):
-                        response = fixture.client.get(route.request.url.replace("http://sparkflow.test", ""), follow_redirects=False)
+                        try:
+                            response = fixture.client.get(route.request.url.replace("http://sparkflow.test", ""), follow_redirects=False)
+                        except Exception as exc:
+                            # Always resolve the intercepted request, even if a fixture fails.
+                            route_errors.append(str(exc))
+                            route.fulfill(status=500, body="Offline fixture error")
+                            return
                         headers = {key: value for key, value in response.headers.items()
                                    if key not in {"content-length", "content-encoding"}}
                         route.fulfill(status=response.status_code, headers=headers, body=response.content)
@@ -65,6 +80,12 @@ class MobileLayoutTests(unittest.TestCase):
                         for path in paths:
                             with self.subTest(role=(principal or {}).get("role", "guest"), width=width, path=path):
                                 page.goto("http://sparkflow.test" + path, wait_until="load")
+                                if route_errors:
+                                    self.fail(route_errors.pop(0))
+                                if path == "/login-workspace":
+                                    frame = page.locator(".v4-screen-frame").bounding_box()
+                                    card = page.locator(".v4-login-grid .v4-card-lg").bounding_box()
+                                    self.assertLessEqual(frame["x"] + frame["width"], card["x"] + card["width"])
                                 page.locator("details").evaluate_all("items => items.forEach(item => item.open = true)")
                                 measurements = page.evaluate("""() => ({
                                     width: innerWidth,
@@ -76,7 +97,10 @@ class MobileLayoutTests(unittest.TestCase):
                                 })""")
                                 self.assertLessEqual(measurements["scroll"], width + 1, measurements)
                                 if principal and principal["role"] == "admin" and path.startswith("/settings"):
-                                    self.assertEqual(1, page.locator("section.settings-section:visible").count())
+                                    overview = width <= 1100 and path == "/settings"
+                                    if overview:
+                                        self.assertTrue(page.locator(".settings-nav").is_visible())
+                                    self.assertEqual(0 if overview else 1, page.locator("section.settings-section:visible").count())
                                 if width <= 430:
                                     small_inputs = page.locator('input:not([type="hidden"]):not([type="checkbox"]), textarea, select').evaluate_all(
                                         "items => items.filter(el => parseFloat(getComputedStyle(el).fontSize) < 16).length"

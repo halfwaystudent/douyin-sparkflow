@@ -35,7 +35,7 @@ class AsyncSaveBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.page = self.fixture.page
         await self.page.evaluate(ASYNC_SAVE)
         await self.fixture.app()
-        await self.fixture.open()
+        await self.fixture.open(logged_in=True)
 
     async def save(self):
         await self.page.locator('.login-desktop-save').click()
@@ -110,7 +110,9 @@ class AsyncSaveBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('身份接口暂不可用', await self.page.locator('[data-binding-result-message]').inner_text())
         self.assertEqual([], await self.fixture.calls('/login-desktop/save/status?'))
         self.assertEqual(fixtures.TICKET, await self.page.locator('#login-desktop-controls').get_attribute('data-workspace-ticket'))
-        self.assertEqual(image_before, await self.page.locator('[data-login-qr]').get_attribute('src'))
+        await self.page.clock.run_for(250)
+        self.assertTrue(image_before.startswith('blob:'))
+        self.assertTrue((await self.page.locator('[data-login-qr]').get_attribute('src')).startswith('blob:'))
         self.assertFalse(await self.page.locator('.login-desktop-save').is_disabled())
         self.assertFalse(await self.page.locator('[data-login-qr]').is_hidden())
         await self.page.evaluate("saveState='done'")
@@ -268,7 +270,7 @@ class AsyncSaveBrowserTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_qr_requests_carry_ticket_header_without_logging_it_in_url(self):
         await self.page.clock.run_for(101)
-        codes = await self.fixture.calls('/login-desktop/qr?')
+        codes = await self.fixture.calls('/login-desktop/qr')
         self.assertEqual(1, len(codes))
         self.assertEqual(fixtures.TICKET, codes[0]['headerTicket'])
         self.assertNotIn(fixtures.TICKET, codes[0]['url'])

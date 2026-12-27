@@ -11,13 +11,13 @@ OTHER_TICKET = "ticket-" + "b" * 32
 
 SHELL = '''<div id="login-desktop-runtime-state"></div><p id="login-desktop-status-text"></p>
 <button class="login-desktop-open">添加新账号</button><button class="login-desktop-save">保存</button><button class="login-desktop-close">关闭</button>
-<section id="interactive-login-section"><div id="login-desktop-controls" data-csrf-token="fixture">
-<p data-login-progress></p><ol><li data-login-step="1"></li><li data-login-step="2"></li><li data-login-step="3"></li></ol>
-<div class="qr-placeholder"><span>等待申请</span></div><img hidden data-login-qr><p data-login-qr-status></p>
-<button data-refresh-login-qr><span>刷新</span></button><button hidden data-recover-login-workspace>重新检查</button></div>
-<details data-login-interaction><summary>登录窗口</summary><p data-interaction-status></p><img hidden data-interaction-image>
-<input type="password" data-interaction-text><button data-interaction-send>输入</button><button data-interaction-expand>展开</button>
-<button data-interaction-refresh>更新画面</button><button data-interaction-key="Enter">确认</button></details></section>
+<section id="interactive-login-section" data-v4-login><div id="login-desktop-controls" data-csrf-token="fixture">
+<button data-inline-start>启动登录浏览器</button><p data-login-progress></p><ol><li data-login-step="1"></li><li data-login-step="2"></li><li data-login-step="3"></li></ol>
+<div class="qr-placeholder"><span>等待申请</span></div><img hidden data-login-qr data-qr-img><p data-login-qr-status data-qr-status></p>
+<button data-refresh-login-qr data-v4-refresh><span>刷新</span></button><button hidden data-recover-login-workspace>重新检查</button></div>
+<details data-login-interaction><summary>登录窗口</summary><p data-interaction-status></p><div class="interaction-viewport"><img hidden data-interaction-image></div>
+<input type="password" data-interaction-keyboard><button data-browser-zoom>放大画面</button><button data-browser-pan hidden>移动画面</button>
+<button data-interaction-refresh>更新画面</button></details></section>
 <section hidden data-binding-result><h2 data-binding-result-title></h2><p data-binding-result-message></p><p data-save-check-status hidden></p><button data-recheck-login-save hidden>重新检查保存结果</button><a data-binding-next></a><a data-binding-preferences></a></section>'''
 
 MOCK = r'''() => {
@@ -32,7 +32,8 @@ MOCK = r'''() => {
     return new Blob([Uint8Array.from(data, c=>c.charCodeAt(0))],{type:'image/png'});
   };
   window.reply = (url) => {
-    if (url.includes('/interaction/screen') || url.startsWith('/login-desktop/qr?')) return new Response(screenBlob());
+    if (url.includes('/interaction/screen') || url === '/login-desktop/qr') return new Response(screenBlob());
+    if (url.endsWith('/interaction/action')) return jsonResponse({ok:true,editable:true});
     if (url === '/login-desktop/open') serverWorkspace = {...activeWorkspace};
     if (url === '/login-desktop/close') serverWorkspace = {state:'closed',active:false,ticket:''};
     if (url === '/login-desktop/qr/refresh') return jsonResponse({ok:true});
@@ -86,28 +87,44 @@ class WorkspaceLifecycleBrowserTests(unittest.IsolatedAsyncioTestCase):
 
     async def app(self):
         await self.page.add_script_tag(path=str(STATIC / "app.js"))
+        await self.page.add_script_tag(path=str(STATIC / "login-workspace-v4.js"))
 
     async def interaction(self):
         await self.page.add_script_tag(path=str(STATIC / "login-interaction.js"))
 
-    async def open(self):
-        await self.page.locator(".login-desktop-open").click()
+    async def open(self, *, logged_in=False):
+        await self.page.evaluate("value => { loggedIn = value; }", logged_in)
+        await self.page.locator("[data-inline-start]").click()
         await self.page.wait_for_function("document.getElementById('login-desktop-controls').dataset.workspaceActive === '1'")
+
+        if logged_in:
+            await self.page.clock.run_for(150)
+            await self.page.locator(".login-desktop-save").wait_for(state="visible")
 
     async def calls(self, contains):
         return await self.page.evaluate("part=>events.filter(item=>item.url.includes(part))", contains)
 
-    async def start_cookie_save(self):
+    async def start_hidden_save(self):
+        # The current UI saves through the workspace and polls a receipt.
         await self.page.evaluate("""() => {
-          document.getElementById('login-desktop-controls').insertAdjacentHTML('beforeend',
-            '<details open data-cookie-login><input data-cookie-display-name><textarea data-cookie-input>sessionid=offline-fixture</textarea><input type="checkbox" data-cookie-relogin-mode><div data-cookie-relogin-row></div><select data-cookie-relogin-select></select><button data-cookie-login-submit>验证并保存</button><p data-cookie-login-status></p></details>');
-          pending['/accounts/cookies']=[];
+          const original = reply;
+          window.reply = url => url === '/login-desktop/save'
+            ? jsonResponse({ok:true,state:'running'}, {status:202}) : original(url);
+          pending['/login-desktop/save/status?'] = [];
+          window.ignoreAbort = true;
         }""")
         await self.app()
-        await self.open()
-        await self.page.locator("[data-cookie-login-submit]").click()
-        await self.page.wait_for_function("pending['/accounts/cookies'].length === 1")
+        await self.open(logged_in=True)
+        await self.page.locator(".login-desktop-save").click()
+        await self.page.wait_for_function("pending['/login-desktop/save/status?'].length === 1")
         await self.page.evaluate("changeVisibility('hidden')")
+
+    async def finish_hidden_save(self, state):
+        await self.page.evaluate("""state => {
+          pending['/login-desktop/save/status?'].shift().resolve(jsonResponse({
+            ok:true, state, result:{ok:false,error:'登录已失效',binding_pending:false}, http_status:400
+          }));
+        }""", state)
 
     async def test_idle_and_active_status_checks_are_bounded_and_queue_is_faster(self):
         await self.app()
@@ -118,9 +135,10 @@ class WorkspaceLifecycleBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(3, len(await self.calls("/login-desktop/status")))
         self.assertEqual(2, len(await self.calls("/heartbeat")))
         self.assertEqual(1, len(await self.calls("/open")))
+        await self.page.locator(".login-desktop-close").click()
         await self.page.evaluate("activeWorkspace={state:'queued',active:false,ticket:activeWorkspace.ticket,position:2}; document.querySelector('.login-desktop-open').disabled=false")
         await self.page.locator(".login-desktop-open").click()
-        await self.page.wait_for_function("document.getElementById('login-desktop-status-text').textContent.includes('排队中')")
+        await self.page.wait_for_function("document.getElementById('login-desktop-runtime-state').textContent.includes('排队中')")
         before = len(await self.calls("/workspace-status"))
         await self.page.clock.run_for(12050)
         self.assertEqual(3, len(await self.calls("/workspace-status")) - before, await self.page.evaluate("events"))
@@ -147,7 +165,7 @@ class WorkspaceLifecycleBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.page.evaluate("changeVisibility('visible')")
         await self.page.clock.run_for(201)
         self.assertEqual(1, len(await self.calls("/open")))
-        self.assertTrue(await self.page.locator("[data-interaction-text]").is_disabled())
+        self.assertTrue(await self.page.locator("[data-interaction-keyboard]").is_disabled())
 
     async def test_back_forward_restore_checks_ownership_before_enabling_input(self):
         await self.app()
@@ -190,9 +208,9 @@ class WorkspaceLifecycleBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, len(await self.calls("/open")))
 
     async def test_background_grace_never_releases_an_in_progress_or_uncertain_save(self):
-        await self.page.evaluate("pending['/login-desktop/save']=[]")
+        await self.page.evaluate("() => { const original=reply; window.reply=url=>url.startsWith('/login-desktop/save')?jsonResponse({ok:true,state:'running'}):original(url); }")
         await self.app()
-        await self.open()
+        await self.open(logged_in=True)
         await self.page.locator(".login-desktop-save").click()
         await self.page.evaluate("changeVisibility('hidden')")
         await self.page.clock.run_for(119000)
@@ -206,37 +224,37 @@ class WorkspaceLifecycleBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.page.locator(".login-desktop-save").is_disabled())
         self.assertTrue(await self.page.locator(".login-desktop-open").is_disabled())
 
-    async def test_late_definite_cookie_failure_releases_an_expired_hidden_grace(self):
-        await self.start_cookie_save()
+    async def test_late_definite_save_failure_releases_an_expired_hidden_grace(self):
+        await self.start_hidden_save()
         await self.page.clock.run_for(180050)
         self.assertEqual([], await self.calls("/release"))
-        await self.page.evaluate("pending['/accounts/cookies'].shift().resolve(jsonResponse({ok:false,error:'Cookie已失效',retryable:false},{status:400}))")
-        await self.page.wait_for_function("document.querySelector('[data-cookie-login-status]').textContent.includes('Cookie已失效')")
+        await self.finish_hidden_save('failed')
+        await self.page.wait_for_function("document.querySelector('[data-binding-result-message]').textContent.includes('登录已失效')")
         await self.page.clock.run_for(101)
         self.assertEqual([TICKET], [item["ticket"] for item in await self.calls("/release")])
         count = len(await self.calls("/heartbeat"))
         await self.page.clock.run_for(60050)
         self.assertEqual(count, len(await self.calls("/heartbeat")))
 
-    async def test_early_definite_cookie_failure_keeps_original_hidden_deadline(self):
-        await self.start_cookie_save()
+    async def test_early_definite_save_failure_keeps_original_hidden_deadline(self):
+        await self.start_hidden_save()
         await self.page.clock.run_for(30050)
-        await self.page.evaluate("pending['/accounts/cookies'].shift().resolve(jsonResponse({ok:false,error:'Cookie已失效',retryable:false},{status:400}))")
-        await self.page.wait_for_function("document.querySelector('[data-cookie-login-status]').textContent.includes('Cookie已失效')")
+        await self.finish_hidden_save('failed')
+        await self.page.wait_for_function("document.querySelector('[data-binding-result-message]').textContent.includes('登录已失效')")
         await self.page.clock.run_for(89000)
         self.assertEqual([], await self.calls("/release"))
         await self.page.clock.run_for(1100)
         self.assertEqual(1, len(await self.calls("/release")))
 
-    async def test_unknown_cookie_result_does_not_release_after_hidden_grace(self):
-        await self.start_cookie_save()
+    async def test_unknown_save_result_does_not_release_after_hidden_grace(self):
+        await self.start_hidden_save()
         await self.page.clock.run_for(180050)
-        await self.page.evaluate("pending['/accounts/cookies'].shift().reject(new TypeError('connection interrupted'))")
+        await self.finish_hidden_save('uncertain')
         await self.page.wait_for_function("document.querySelector('[data-binding-result-title]').textContent.includes('待核对')")
         await self.page.clock.run_for(60050)
         self.assertEqual([], await self.calls("/release"))
         self.assertTrue(await self.page.locator(".login-desktop-save").is_disabled())
-        self.assertTrue(await self.page.locator("[data-cookie-login-submit]").is_disabled())
+        self.assertTrue(await self.page.locator("[data-inline-start]").is_disabled())
 
     async def test_manual_qr_timeout_restores_button_without_automatic_regeneration(self):
         await self.app()
@@ -245,7 +263,7 @@ class WorkspaceLifecycleBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.page.wait_for_function("!document.querySelector('[data-refresh-login-qr]').disabled")
         await self.page.evaluate("pending['/qr/refresh']=[]")
         await self.page.locator("[data-refresh-login-qr]").click()
-        await self.page.clock.run_for(25001)
+        await self.page.clock.run_for(95001)
         self.assertEqual(1, len(await self.calls("/qr/refresh")))
         self.assertFalse(await self.page.locator("[data-refresh-login-qr]").is_disabled())
         self.assertIn("超时", await self.page.locator("[data-login-qr-status]").inner_text())
@@ -257,9 +275,9 @@ class WorkspaceLifecycleBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.open()
         await self.page.evaluate("loggedIn=true")
         await self.page.clock.run_for(30001)
-        self.assertIn("当前浏览器已登录：Alice", await self.page.locator("#login-desktop-status-text").inner_text())
+        self.assertIn("当前账号为 Alice", await self.page.locator("#login-desktop-status-text").inner_text())
         await self.page.clock.run_for(1001)
-        self.assertIn("当前浏览器已登录：Alice", await self.page.locator("#login-desktop-status-text").inner_text())
+        self.assertIn("当前账号为 Alice", await self.page.locator("#login-desktop-status-text").inner_text())
 
     async def test_interaction_pause_discards_old_response_and_queued_actions(self):
         await self.page.evaluate("setTicket(activeWorkspace.ticket);document.querySelector('details').open=true;pending['/interaction/screen']=[];ignoreAbort=true")
@@ -271,15 +289,19 @@ class WorkspaceLifecycleBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], await self.calls("/open"))
         await self.page.evaluate("pending['/interaction/screen'].shift().resolve(new Response(screenBlob()));delete pending['/interaction/screen']")
         await self.page.wait_for_function("document.querySelector('[data-interaction-image]').hidden === false")
+        await self.page.locator("[data-interaction-image]").click()
+        await self.page.wait_for_function("events.filter(e=>e.url.endsWith('/interaction/action')).length === 2")
         await self.page.evaluate("pending['/interaction/action']=[]")
-        await self.page.locator("[data-interaction-text]").fill("temporary-password")
-        await self.page.locator("[data-interaction-text]").press("Enter")
-        await self.page.locator("[data-interaction-key]").click()
+        await self.page.locator("[data-interaction-keyboard]").fill("offline-sample")
+        await self.page.locator("[data-interaction-keyboard]").press("Enter")
+        await self.page.wait_for_function("pending['/interaction/action'].length === 1")
         await self.page.evaluate("document.querySelector('details').open=false")
-        await self.page.wait_for_function("document.querySelector('[data-interaction-text]').value === ''")
+        await self.page.wait_for_function("document.querySelector('[data-interaction-keyboard]').value === ''")
         await self.page.evaluate("pending['/interaction/action'].shift().resolve(jsonResponse({ok:true}))")
         await self.page.clock.run_for(10001)
-        self.assertEqual(1, len(await self.calls("/interaction/action")))
+        actions = await self.calls("/interaction/action")
+        self.assertEqual(3, len(actions))  # pointer down/up, text, no queued Enter
+        self.assertIn("offline-sample", actions[-1]["action"])
         self.assertTrue(await self.page.locator("[data-interaction-image]").is_hidden())
 
     async def test_interaction_resumes_after_back_forward_and_does_not_poll_closed_panel(self):
@@ -290,9 +312,9 @@ class WorkspaceLifecycleBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.page.locator("details").evaluate("element=>element.open=true")
         await self.page.clock.run_for(1)
         await self.page.wait_for_function("document.querySelector('[data-interaction-image]').hidden === false")
-        await self.page.locator("[data-interaction-text]").fill("one-time-value")
+        await self.page.locator("[data-interaction-keyboard]").fill("one-time-value")
         await self.page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}))")
-        self.assertEqual("", await self.page.locator("[data-interaction-text]").input_value())
+        self.assertEqual("", await self.page.locator("[data-interaction-keyboard]").input_value())
         count = len(await self.calls("/interaction/screen"))
         await self.page.clock.run_for(60050)
         self.assertEqual(count, len(await self.calls("/interaction/screen")))
@@ -301,19 +323,22 @@ class WorkspaceLifecycleBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.page.wait_for_function("document.querySelector('[data-interaction-image]').hidden === false")
         self.assertEqual(count + 1, len(await self.calls("/interaction/screen")))
 
-    async def test_interaction_feedback_is_not_overwritten_by_frames_and_expand_has_escape(self):
+    async def test_interaction_feedback_survives_frames_and_zoom_can_be_reset(self):
         await self.page.evaluate("setTicket(activeWorkspace.ticket);document.querySelector('details').open=true")
         await self.interaction()
         await self.page.clock.run_for(1)
         await self.page.wait_for_function("document.querySelector('[data-interaction-image]').hidden === false")
-        await self.page.locator("[data-interaction-text]").fill("synthetic-verification")
-        await self.page.locator("[data-interaction-text]").press("Enter")
-        await self.page.wait_for_function("document.querySelector('[data-interaction-status]').textContent.includes('已输入')")
+        await self.page.locator("[data-interaction-image]").click()
+        await self.page.wait_for_function("events.filter(e=>e.url.endsWith('/interaction/action')).length === 2")
+        await self.page.evaluate("fail['/interaction/action']=503")
+        await self.page.locator("[data-interaction-keyboard]").fill("offline-sample")
+        await self.page.wait_for_function("document.querySelector('[data-interaction-status]').textContent.includes('fixture failure')")
         await self.page.clock.run_for(3001)
-        self.assertIn("已输入", await self.page.locator("[data-interaction-status]").inner_text(), await self.page.evaluate("({events, value:document.querySelector('[data-interaction-text]').value, disabled:document.querySelector('[data-interaction-send]').disabled})"))
-        self.assertEqual("", await self.page.locator("[data-interaction-text]").input_value())
-        self.assertEqual(1, len(await self.calls("/interaction/action")))
-        await self.page.locator("[data-interaction-expand]").click()
-        self.assertEqual("true", await self.page.locator("[data-interaction-expand]").get_attribute("aria-expanded"))
-        await self.page.keyboard.press("Escape")
-        self.assertEqual("false", await self.page.locator("[data-interaction-expand]").get_attribute("aria-expanded"))
+        self.assertIn("fixture failure", await self.page.locator("[data-interaction-status]").inner_text())
+        self.assertEqual("", await self.page.locator("[data-interaction-keyboard]").input_value())
+        self.assertEqual(3, len(await self.calls("/interaction/action")))
+        zoom = self.page.locator("[data-browser-zoom]")
+        await zoom.click()
+        self.assertEqual("true", await zoom.get_attribute("aria-pressed"))
+        await zoom.click()
+        self.assertEqual("false", await zoom.get_attribute("aria-pressed"))

@@ -1,6 +1,8 @@
 """Account-scoped setup and first-time binding contracts (no external services)."""
 
 from html import unescape
+from pathlib import Path
+import tempfile
 import os
 import re
 import unittest
@@ -14,7 +16,7 @@ from tests import test_async_save_browser as browser_fixtures
 from tests import test_shared_security as fixtures
 from tests.auth_helpers import login_form
 from utils import config
-from webui import app as app_module, passkeys, registration, users
+from webui import app as app_module, login_lock, passkeys, registration, users
 
 
 ALICE = {"username": "alice", "role": "user"}
@@ -120,7 +122,7 @@ class AccountSetupTests(unittest.TestCase):
                 flag = 'data-setup-in-progress="' + ("1" if expected == "/setup" else "0") + '"'
                 self.assertIn(flag, client.get("/login-workspace").text)
 
-    def test_registration_login_cookie_binding_and_target_save_return_to_new_account(self):
+    def test_registration_login_workspace_binding_and_target_save_return_to_new_account(self):
         registration.configure("public", False, 100)
         client = TestClient(self.fixture.application)
         page = client.get("/register")
@@ -134,9 +136,21 @@ class AccountSetupTests(unittest.TestCase):
         self.assertIn('data-setup-in-progress="1"', client.get("/login-workspace").text)
 
         csrf = self.fixture.token(client)
-        verified = (True, "", {"username": "New scoped account", "trusted": {"uid": "78901"}}, "")
-        with patch.object(app_module, "verify_login_result", new=AsyncMock(return_value=verified)):
-            saved = client.post("/accounts/cookies", data={"csrf_token": csrf, "cookie_input": "sessionid=local-fixture"})
+        exported = {"username": "New scoped account", "cookies": [{"name": "sessionid", "value": "local-fixture"}]}
+        trusted = {"uid": "78901", "source": app_module.account_identity.IDENTITY_SOURCE, "version": 1}
+
+        def desktop(path, **kwargs):
+            return {"ok": True, "result": exported} if path == "/export" else {"ok": True}
+
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(login_lock, "LOCK_PATH", Path(directory) / "workspace.json"),
+              patch.object(app_module, "call_login_desktop", side_effect=desktop),
+              patch.object(app_module.account_identity, "fetch_trusted_identity", return_value=trusted),
+              patch.object(app_module, "verify_account_session", new=AsyncMock())):
+            opened = client.post("/login-desktop/open", data={"csrf_token": csrf, "mode": "add"})
+            self.assertEqual(200, opened.status_code, opened.text)
+            ticket = opened.json()["workspace"]["ticket"]
+            saved = client.post("/login-desktop/save", data={"csrf_token": csrf, "ticket": ticket})
         self.assertEqual(200, saved.status_code, saved.text)
         account = saved.json()["account"]
         ref = account["account_ref"]
@@ -165,7 +179,7 @@ class AccountSetupWorkspaceBrowserTests(unittest.IsolatedAsyncioTestCase):
             saveState = 'done';
         }""")
         await workspace.app()
-        await workspace.open()
+        await workspace.open(logged_in=True)
         await page.locator(".login-desktop-save").click()
         await page.wait_for_function("document.querySelector('[data-binding-result-title]').textContent === '账号已保存'")
         self.assertEqual("/setup?account_ref=account-selected-not-uid", await page.locator("[data-binding-next]").get_attribute("href"))
