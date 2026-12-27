@@ -17,7 +17,7 @@ def flame_sub_text(flame_state, flame_days, recover_remaining, key, stale=False)
     if flame_state == 1:
         return '今日已续上'
     if flame_state == 2:
-        return '已发送，等对方回' if key in ('confirmed', 'receipt_only', 'page_echo', 'unconfirmed') else '今日待互动'
+        return '已发送，等对方回' if key == 'confirmed' else '今日待互动'
     if flame_state == 3:
         if recover_remaining is not None:
             return f'断火恢复 · 剩余 {int(recover_remaining)} 天'
@@ -68,7 +68,8 @@ def _full_reason(key, entry, can_retry):
         return '平台已接受消息并返回回执，尚未核对到页面气泡确认。'
     if key == 'failed':
         base = reason_disp or (f'平台或浏览器返回：{cat}' if cat else '本次发送返回异常，未确认送达。')
-        return base + (f'（{skip}）' if skip and skip not in base else '')
+        recovery = (entry.get('recovery') or {}).get('message') or ''
+        return base + (f'（{skip}）' if skip and skip not in base else '') + recovery
     if key == 'page_echo':
         return '页面看到了刚发出的消息，但未拿到平台确认回执。为避免重复发送，请先核对聊天记录。'
     if key == 'unconfirmed':
@@ -224,8 +225,10 @@ def dashboard_view(accounts, snapshot, config, running):
         for idx, it in enumerate(brow.get('items_list') or []):
             key, entry = bmap.get(it.get('target'), ('', {}))
             cat = entry.get('categoryLabel') or ''
-            if key in ('confirmed', 'receipt_only'):
+            if key == 'confirmed':
                 send_label, send_cls = '已发送', 'ok'
+            elif key == 'receipt_only':
+                send_label, send_cls = '已收回执', 'warn'
             elif key == 'failed':
                 send_label, send_cls = '发送失败', 'bad'
             elif key in ('page_echo', 'unconfirmed'):

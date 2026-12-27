@@ -141,33 +141,26 @@ class AccountOwnershipTests(unittest.TestCase):
         ):
             return self.client.post("/login-desktop/save", data={"csrf_token": "t"})
 
-    def _post_cookie_login(self, username, principal, unique_id):
+    def _assert_retired_import_cannot_change_ownership(self):
+        before_accounts = self._accounts()
+        before_users = self._users()
         with (
-            patch.object(app_module, "current_user", return_value=username),
-            patch.object(app_module, "current_principal", return_value=principal),
+            patch.object(app_module, "current_user", return_value="zxb"),
+            patch.object(app_module, "current_principal", return_value=self._principal("zxb", [])),
             patch.object(app_module, "validate_csrf", return_value=True),
-            patch.object(
-                app_module,
-                "verify_login_result",
-                return_value=(
-                    True,
-                    "",
-                    {
-                        "unique_id": unique_id,
-                        "username": "主号",
-                        "display_id": "",
-                        "trusted": {"uid": unique_id, "source": "creator_im_user_token", "version": 1},
-                    },
-                    "",
-                ),
-            ),
-            patch.object(app_module, "call_login_desktop", return_value={"ok": True}),
-            self._trusted(unique_id),
+            patch.object(app_module, "verify_login_result") as verify,
+            patch.object(app_module, "call_login_desktop") as desktop,
         ):
-            return self.client.post(
+            response = self.client.post(
                 "/accounts/cookies",
-                data={"csrf_token": "t", "cookie_input": "sessionid=abc; sid_guard=def"},
+                data={"csrf_token": "t", "cookie_input": "offline-fixture"},
+                follow_redirects=False,
             )
+        self.assertEqual(404, response.status_code)
+        verify.assert_not_called()
+        desktop.assert_not_called()
+        self.assertEqual(before_accounts, self._accounts())
+        self.assertEqual(before_users, self._users())
 
     def _delete(self, username, principal, unique_id):
         with (
@@ -200,15 +193,11 @@ class AccountOwnershipTests(unittest.TestCase):
         self.assertEqual(["阿杰"], accounts[0]["targets"])
         self.assertEqual(["acc-1"], self._refs("zxb"))
 
-    def test_cookie_login_adopts_an_unassigned_account(self):
+    def test_retired_cookie_import_cannot_claim_an_unassigned_account(self):
         self._write_accounts([_account("1001", "acc-1", "主号")])
         self._write_users([_web_user("zxb", [])])
 
-        response = self._post_cookie_login("zxb", self._principal("zxb", []), "1001")
-
-        self.assertEqual(200, response.status_code)
-        self.assertEqual(["acc-1"], self._refs("zxb"))
-        self.assertEqual("acc-1", self._accounts()[0]["account_ref"])
+        self._assert_retired_import_cannot_change_ownership()
 
     # -- A5: a brand-new Douyin account is created and bound --------------
 
@@ -251,16 +240,11 @@ class AccountOwnershipTests(unittest.TestCase):
         self.assertEqual(["acc-1"], self._refs("zcf"))
         self.assertEqual([], self._refs("zxb"))
 
-    def test_cookie_login_refuses_an_account_owned_by_another_user(self):
+    def test_retired_cookie_import_cannot_reassign_another_users_account(self):
         self._write_accounts([_account("1001", "acc-1", "主号")])
         self._write_users([_web_user("zcf", ["acc-1"]), _web_user("zxb", [])])
 
-        response = self._post_cookie_login("zxb", self._principal("zxb", []), "1001")
-
-        self.assertEqual(403, response.status_code)
-        self.assertIn("已经绑定给其他用户", response.json()["error"])
-        self.assertEqual(["acc-1"], self._refs("zcf"))
-        self.assertEqual([], self._refs("zxb"))
+        self._assert_retired_import_cannot_change_ownership()
 
     # -- A2/A4: owner-only delete with reference cleanup ------------------
 

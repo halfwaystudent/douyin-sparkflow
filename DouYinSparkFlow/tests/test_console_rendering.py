@@ -1,8 +1,9 @@
 import re
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from webui import app as app_module
+from webui import app as app_module, v3view
 
 
 def _account_row(**overrides):
@@ -70,7 +71,7 @@ def _summary(**overrides):
 
 
 class DashboardProgressRenderingTests(unittest.TestCase):
-    """The dashboard must show weak-evidence sends as progress, in yellow."""
+    """The dashboard tracks confirmations. Send details also count weaker evidence."""
 
     def setUp(self):
         self._original_window_state = app_module.templates.env.globals.get(
@@ -134,9 +135,18 @@ class DashboardProgressRenderingTests(unittest.TestCase):
             },
             "csrf_token": "test",
         }
+        if template == "dashboard.html":
+            # Build the same today_view that the homepage route supplies.
+            with patch.object(v3view.personal_streak, "unified_schedule_enabled", return_value=False), \
+                    patch.object(v3view.tasks, "manual_send_bucket", return_value=None):
+                context["today_view"] = v3view.dashboard_view(
+                    accounts, ops["send_console"], context["runtime_config"], False
+                )
+        if template == "send_console.html":
+            context["send_filters"] = {"status": "all", "accounts": [], "query": ""}
         return app_module.templates.env.get_template(template).render(context)
 
-    def test_all_page_echo_sends_still_drive_the_progress(self):
+    def test_all_page_echo_sends_are_evidence_but_do_not_complete_the_day(self):
         summary = _summary(
             total_targets=11,
             enabled_accounts=3,
@@ -151,16 +161,15 @@ class DashboardProgressRenderingTests(unittest.TestCase):
 
         html = self._render(summary, [account])
 
-        self.assertIn("--strong-pct: 0%", html)
-        self.assertIn("--weak-pct: 100%", html)
-        self.assertIn("今日发送进度", html)
-        self.assertIn('<small>已发送</small>', html)
-        self.assertIn('data-overview-value="progress">11/11<', html)
-        self.assertIn("已发送 8/8 · 强确认 0", html)
-        self.assertIn("progress-echo", html)
-        self.assertIn("弱证据（仅回显/仅回执） <b data-overview-value=\"weakSent\">11</b>", html)
+        self.assertIn('data-score>0 / 11<', html)
+        self.assertIn("已确认 0/8", html)
+        self.assertIn("11 个目标待确认", html)
+        self.assertNotIn("今日发送均已确认", html)
+        detail = self._render(summary, [account], template="send_console.html")
+        self.assertIn('data-overview-value="sentTotal">11<', detail)
+        self.assertIn('data-overview-value="weakSent">11<', detail)
 
-    def test_mixed_evidence_splits_the_bar_and_the_percentage(self):
+    def test_mixed_evidence_separates_confirmations_from_receipts(self):
         summary = _summary(
             total_targets=10,
             today_confirmed_targets=2,
@@ -178,10 +187,13 @@ class DashboardProgressRenderingTests(unittest.TestCase):
 
         html = self._render(summary, [account])
 
-        self.assertIn("--strong-pct: 20%", html)
-        self.assertIn("--weak-pct: 40%", html)
-        self.assertIn('data-overview-value="progress">6/10<', html)
-        self.assertIn("已发送 6/10 · 强确认 2", html)
+        self.assertIn("width: 20.0%", html)
+        self.assertIn('data-score>2 / 10<', html)
+        self.assertIn("已确认 2/10", html)
+        detail = self._render(summary, [account], template="send_console.html")
+        self.assertIn('data-overview-value="sentTotal">6<', detail)
+        self.assertIn('data-overview-value="weakSent">4<', detail)
+        self.assertIn('data-overview-value="confirmed">2<', detail)
 
     def test_strong_only_keeps_the_original_single_segment(self):
         summary = _summary(
@@ -195,28 +207,25 @@ class DashboardProgressRenderingTests(unittest.TestCase):
 
         html = self._render(summary, [account])
 
-        self.assertIn("--strong-pct: 100%", html)
-        self.assertIn("--weak-pct: 0%", html)
-        self.assertIn("已发送 8/8 · 强确认 8", html)
+        self.assertIn("width: 100.0%", html)
+        self.assertIn("今日发送均已确认", html)
+        self.assertIn("已完成 8/8", html)
+        self.assertNotIn("都续上了", html)
 
     def test_half_up_rounding_matches_the_live_refresh(self):
-        # 1/8 = 12.5% must render 13%, the same way app.js Math.round does,
-        # otherwise the server-rendered ring and the polled refresh disagree.
-        summary = _summary(total_targets=8, today_confirmed_targets=1)
+        # 1/16 = 6.25%, rounded to tenths by Math.round in console.js.
+        summary = _summary(total_targets=16, today_confirmed_targets=1)
         account = _account_row(
-            total_targets=8,
+            total_targets=16,
             confirmed_targets=[{"status": "sent"}],
         )
 
         html = self._render(summary, [account])
 
-        self.assertIn("--strong-pct: 13%", html)
-        self.assertIn("--weak-pct: 0%", html)
-        self.assertIn('data-overview-value="progress">1/8<', html)
+        self.assertIn("width: 6.3%", html)
+        self.assertIn('data-score>1 / 16<', html)
 
-    def test_weak_segment_absorbs_the_rounding_remainder(self):
-        # 1/8 and 7/8 both land on .5; rounding each on its own used to print
-        # 13% + 88% = 101% in the badge.
+    def test_weak_evidence_keeps_unconfirmed_remainder_visible(self):
         summary = _summary(
             total_targets=8,
             today_confirmed_targets=1,
@@ -231,14 +240,13 @@ class DashboardProgressRenderingTests(unittest.TestCase):
 
         html = self._render(summary, [account])
 
-        self.assertIn("--strong-pct: 13%", html)
-        self.assertIn("--weak-pct: 87%", html)
-        self.assertIn('data-overview-value="progressPercent">100%<', html)
-        self.assertIn('data-overview-value="progress">8/8<', html)
+        self.assertIn("width: 12.5%", html)
+        self.assertIn("7 个目标待确认", html)
+        self.assertIn('data-score>1 / 8<', html)
 
-    def test_segment_widths_never_exceed_one_hundred_percent(self):
-        width_pattern = re.compile(r"--strong-pct: (\d+)%; --weak-pct: (\d+)%")
-        badge_pattern = re.compile(r'data-overview-value="progressPercent">(\d+)%<')
+    def test_bar_width_matches_the_accessible_progress(self):
+        bar = re.compile(r'role="progressbar" aria-valuenow="(\d+)" aria-valuemin="0" '
+                         r'aria-valuemax="(\d+)"><div style="width: ([\d.]+)%')
 
         for total in range(1, 21):
             for strong in range(total + 1):
@@ -255,14 +263,12 @@ class DashboardProgressRenderingTests(unittest.TestCase):
                 )
 
                 html = self._render(summary, [account])
-                strong_pct, weak_pct = (
-                    int(value) for value in width_pattern.search(html).groups()
-                )
-                badge_pct = int(badge_pattern.search(html).group(1))
-
                 with self.subTest(total=total, strong=strong):
-                    self.assertLessEqual(strong_pct + weak_pct, 100)
-                    self.assertEqual(strong_pct + weak_pct, badge_pct)
+                    match = bar.search(html)
+                    self.assertIsNotNone(match)
+                    self.assertEqual((strong, total), (int(match[1]), int(match[2])))
+                    self.assertLessEqual(float(match[3]), 100)
+                    self.assertAlmostEqual(float(match[3]), 100 * strong / total, delta=0.050001)
 
     def test_ops_panel_no_longer_renders_the_schedule_diagnostics(self):
         # The whole 调度核对 block was removed: the alignment checker flagged the
@@ -308,7 +314,9 @@ class DashboardProgressRenderingTests(unittest.TestCase):
         self.assertNotIn("——", html)
         # The controls that stay behind must still be there.
         self.assertIn("补发异常", html)
-        self.assertIn("全部重发", html)
+        self.assertNotIn("全部重发", html)
+        self.assertIn("仅发送待发送目标", html)
+        self.assertIn('action="/ops/run-unsent"', html)
         self.assertIn("自动发送窗口", html)
         self.assertIn("预览效果", html)
         self.assertIn("更新发送窗口", html)

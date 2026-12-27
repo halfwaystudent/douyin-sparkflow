@@ -36,14 +36,17 @@
       if (!response.ok) throw Error();
       const {summary,accounts} = await response.json();
       const byRef = new Map(accounts.map(a=>[a.recordRef,a]));
-      if (accounts.length!==rows.length || rows.some(r=>byRef.get(r.dataset.ref)?.total!==Number(r.dataset.total))) {
+      if (accounts.length!==rows.length || byRef.size!==rows.length ||
+          rows.some(r=>!r.dataset.ref || byRef.get(r.dataset.ref)?.total!==Number(r.dataset.total))) {
         fresh.textContent='账号有变化，请刷新'; return;
       }
       if (!summary.total) return;
       const {confirmed,total,attention} = summary;
-      home.querySelector('[data-head]').textContent = confirmed===total?'今天的火花都续上了':attention?'有 '+attention+' 个目标需要处理':'今天还有 '+(total-confirmed)+' 个待确认';
+      home.querySelector('[data-head]').textContent = confirmed===total?'今日发送均已确认':attention?'有 '+attention+' 个目标需要处理':'今天还有 '+(total-confirmed)+' 个目标待确认';
       home.querySelector('[data-score]').textContent = confirmed+' / '+total;
-      home.querySelector('.lite-progress div').style.width = Math.min(100,confirmed/total*100)+'%';
+      const progress = home.querySelector('.lite-progress');
+      progress.setAttribute('aria-valuenow', String(confirmed));
+      progress.querySelector('div').style.width = Math.min(100,Math.round(confirmed*1000/total)/10)+'%';
       fresh.textContent=rows.length+' 个启用账号';
       for (const r of rows) {
         const a = byRef.get(r.dataset.ref), ok = a.total>0 && a.confirmed===a.total;

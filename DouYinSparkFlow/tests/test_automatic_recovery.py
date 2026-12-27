@@ -203,8 +203,8 @@ class RecoveryCallerTests(unittest.TestCase):
                     self.assertFalse(tasks._mark_browser_target_in_flight(source, 'friend', run_id='blocked'))
                     self.assertEqual(path.read_bytes(), before)
 
-    def test_binary_8101_can_repeat_after_wait_without_a_daily_cap(self):
-        from core import automatic_recovery as A, recovery_queue as Q
+    def test_binary_8101_account_pause_outlasts_target_cooldown(self):
+        from core import automatic_recovery as A, recovery_queue as Q, streak_state
         from tests.test_refusal_8101_fallback import refused_8101
         receipt = refused_8101()['failure_queue']['friend']['serverReceipt']
         user = self.fresh()
@@ -212,22 +212,28 @@ class RecoveryCallerTests(unittest.TestCase):
         with recovery_store([user], start) as (path, clock), \
                 patch.object(Q.random, 'randint', return_value=45), \
                 patch.object(tasks, '_scheduled_send_time', return_value=start-timedelta(minutes=1)):
-            for number in range(7):
-                now = start+timedelta(minutes=50*number)
+            scoped = json.loads(path.read_text())[0]
+            scoped[A.TICKET] = {'day': start.date().isoformat(), 'target': 'friend', 'runId': 'one'}
+            self.assertTrue(tasks._mark_browser_target_in_flight(scoped, 'friend', run_id='one'))
+            self.assertTrue(tasks._persist_browser_pre_enter_unknown(scoped, 'friend', 'synthetic', start.isoformat()))
+            rejected_at = start + timedelta(seconds=1)
+            tasks._persist_browser_send_failure(scoped, 'friend', 'synthetic', 'send_rejected',
+                'synthetic', rejected_at.astimezone(timezone.utc).isoformat(timespec='seconds'),
+                server_receipt=receipt, override_sent_unverified=True)
+            saved = json.loads(path.read_text())[0]
+            self.assertEqual(Q.target_entry(saved, 'friend', rejected_at)['sequence'], 1)
+            self.assertFalse(Q.due(saved, 'friend', start + timedelta(minutes=44)))
+            self.assertTrue(Q.due(saved, 'friend', start + timedelta(minutes=46)))
+            before = path.read_bytes()
+            for number in range(1, 7):
+                now = start + timedelta(minutes=50 * number)
                 clock.now.return_value = now
                 scoped = json.loads(path.read_text())[0]
-                scoped['targets'] = ['friend']
                 scoped[A.TICKET] = {'day': now.date().isoformat(), 'target': 'friend', 'runId': str(number)}
-                self.assertTrue(tasks._mark_browser_target_in_flight(scoped, 'friend', run_id=str(number)))
-                self.assertTrue(tasks._persist_browser_pre_enter_unknown(scoped, 'friend', 'synthetic', now.isoformat()))
-                tasks._persist_browser_send_failure(scoped, 'friend', 'synthetic', 'send_rejected',
-                    'synthetic', (now+timedelta(seconds=1)).astimezone(timezone.utc).isoformat(timespec='seconds'), server_receipt=receipt,
-                    override_sent_unverified=True)
-                saved = json.loads(path.read_text())[0]
-                row = Q.target_entry(saved, 'friend', now+timedelta(seconds=1))
-                self.assertEqual(row['sequence'], number+1)
-                self.assertFalse(Q.due(saved, 'friend', now+timedelta(minutes=44)))
-                self.assertTrue(Q.due(saved, 'friend', now+timedelta(minutes=46)))
+                self.assertTrue(streak_state.refusal_8101_active(scoped, now))
+                self.assertFalse(A.permitted(scoped, 'friend', now))
+                self.assertFalse(tasks._mark_browser_target_in_flight(scoped, 'friend', run_id=str(number)))
+                self.assertEqual(before, path.read_bytes())
 
     def test_lost_readback_never_authorizes_enter_and_keeps_reservation(self):
         from core import automatic_recovery as A, recovery_queue as Q
@@ -254,7 +260,7 @@ class RecoveryCallerTests(unittest.TestCase):
             row = Q.target_entry(json.loads(path.read_text())[0], 'friend', NOW)
             self.assertEqual(row['kind'], 'unsent')
 
-    def test_global_run_batches_ordinary_targets_before_8101(self):
+    def test_global_run_skips_all_targets_of_an_account_paused_by_8101(self):
         from core import automatic_recovery as A, streak_state
         from tests.test_refusal_8101_fallback import refused_8101 as rejected
         now = NOW.replace(hour=16)
@@ -270,13 +276,9 @@ class RecoveryCallerTests(unittest.TestCase):
                 patch.object(tasks, 'run_browser_tasks', new_callable=AsyncMock) as sender, \
                 patch.object(tasks, '_append_streak_run_report'), \
                 patch.object(tasks.notifications, 'notify_run_finished'):
-            self.assertEqual(asyncio.run(A.run(CFG)), 'completed')
-            sender.assert_awaited_once()
-            selected = sender.await_args.args[1]
-            self.assertEqual(len(selected), 1)
-            self.assertCountEqual(selected[0]['targets'], user['targets'])
-            self.assertEqual(selected[0]['targets'][-1], 'friend')
-            self.assertFalse(sender.await_args.args[0]['multiTask'])
+            self.assertTrue(streak_state.refusal_8101_active(user, now))
+            self.assertEqual(asyncio.run(A.run(CFG)), 'skipped_no_runnable_accounts')
+            sender.assert_not_awaited()
 
     def test_initial_page_failure_closes_before_random_account_cooldown_without_claim(self):
         from core import page_readiness, recovery_queue as Q

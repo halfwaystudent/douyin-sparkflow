@@ -4241,6 +4241,15 @@ def create_app():
         if config.get("protocolDryRun"):
             return respond("warning", "试运行期间不能发送。")
         channel = manual_retry_channel(config)
+        # A manual request must not carry over to a pause that appeared
+        # while it was waiting for the task lock.
+        def active_pauses(row):
+            return (
+                streak_state.platform_risk_active(row),
+                streak_state.refusal_8101_active(row),
+            )
+
+        initial_pauses = active_pauses(account)
         run_id = None
         run_status = "completed"
         account_copy = dict(account, targets=[target_name])
@@ -4257,6 +4266,9 @@ def create_app():
                         return respond("warning", "账号登录已变化，本次未发送，请刷新页面。", status_code=409)
                     if get_config(force_reload=True).get("protocolDryRun"):
                         return respond("warning", "试运行期间不能发送。")
+                    if any(current and not previous for current, previous in zip(active_pauses(fresh), initial_pauses)):
+                        return respond("warning", "账号刚因平台风险暂停，本次未发送，请刷新页面核对账号状态。",
+                                       canRetry=False)
                     if requires_confirmation(fresh):
                         return confirmation_required_response()
                     from core import personal_streak, tasks

@@ -85,7 +85,7 @@
     <div class="v3-hero-top">
       <div class="v3-hero-left">
         <div class="v3-kicker"><i data-lucide="flame" aria-hidden="true"></i>今日进度</div>
-        <h2 data-head>{% if not tv.summaryTotal %}{{ '选择要续火花的好友' if accounts else '添加你的第一个账号' }}{% elif tv.done == tv.summaryTotal %}今天的火花都续上了{% elif tv.attention %}有 {{ tv.attention }} 个目标需要处理{% else %}今天还有 {{ tv.summaryTotal - tv.done }} 个目标未续{% endif %}</h2>
+        <h2 data-head>{% if not tv.summaryTotal %}{{ '选择要续火花的好友' if accounts else '添加你的第一个账号' }}{% elif tv.done == tv.summaryTotal %}今日发送均已确认{% elif tv.attention %}有 {{ tv.attention }} 个目标需要处理{% else %}今天还有 {{ tv.summaryTotal - tv.done }} 个目标待确认{% endif %}</h2>
         {% if tv.summaryTotal %}
         <div class="v3-score num"><b data-score>{{ tv.done }} / {{ tv.summaryTotal }}</b> 个目标已确认</div>
         {% endif %}
@@ -103,7 +103,7 @@
       </div>
     </div>
     {% if tv.summaryTotal %}
-    <div class="lite-progress v3-progress" role="progressbar" aria-valuenow="{{ tv.done }}" aria-valuemin="0" aria-valuemax="{{ tv.summaryTotal }}"><div style="width: {{ ((tv.done * 100 / tv.summaryTotal)|round(1)) }}%"></div></div>
+    <div class="lite-progress v3-progress" role="progressbar" aria-valuenow="{{ tv.done }}" aria-valuemin="0" aria-valuemax="{{ tv.summaryTotal }}"><div style="width: {{ ((tv.done * 1000 / tv.summaryTotal + 0.5)|int) / 10 }}%"></div></div>
     {% endif %}
     {% if tv.windowEnabled %}
     <div class="v3-window">

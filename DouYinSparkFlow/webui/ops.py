@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 from filelock import FileLock, Timeout as FileLockTimeout
 
 from core import identity as account_identity
-from core import streak_state
+from core import recovery_queue, streak_state
 from core.send_state import history_entry_is_strong_confirmed_today, parse_sent_at
 from core.tasks import (
     TEMPORARY_ACCOUNT_FAILURE_CATEGORIES,
@@ -31,6 +31,7 @@ from utils.config import (
     repo_root,
     update_config,
 )
+from webui.app_helpers import receipt_only_today
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ WINDOWED_SCHEDULE_RE = re.compile(r"^(\d{2}):(\d{2})-(\d{2}):(\d{2})/(\d+)m$", r
 
 CONFIRMATION_LABELS = {
     "cdp_message_send_receipt": "服务端回执",
+    "cdp_message_send_receipt_without_dom_bubble": "仅服务端回执",
     "browser_visible_count_increased": "页面回显",
     "protocol_send_receipt": "协议发送回执",
     "streak_verified": "续火花已核验",
@@ -69,6 +71,7 @@ CONFIRMATION_LABELS = {
 }
 
 FAILURE_CATEGORY_LABELS = {
+    "send_rejected": "服务端明确拒绝",
     "browser_dialog_blocked": "页面弹窗需人工检查，已停止自动操作",
     "browser_stage_timeout": "页面阶段超时（整轮暂停）",
     "friend_identity_mismatch": "聊天对象身份不一致，已停止发送",
@@ -1380,7 +1383,78 @@ def _friend_index_status(account, target_name):
     }
 
 
-def _account_blocked_target_status(account, item, account_failure, now):
+def _recovery_display(row, now):
+    """Project validated queue times into the console without scheduling work."""
+    at = _parse_sent_at(row.get("nextAttemptAt"), now.tzinfo)
+    if not at:
+        return {"state": "invalid", "remainingSeconds": 0, "message": "恢复时间无效，请检查恢复队列。"}
+    remaining = max(0, int(at.timestamp() - now.timestamp()))
+    label = at.strftime("%H:%M:%S")
+    return {
+        "state": "waiting" if at > now else "elapsed",
+        "nextAttemptAt": row["nextAttemptAt"],
+        "nextAttemptDisplay": label,
+        "remainingSeconds": remaining,
+        "message": f"冷却至 {label}，届时重新检查。" if at > now else "冷却已结束，等待下一轮调度。",
+    }
+
+
+def _console_account_recovery(account, failure, now):
+    if recovery_queue.ACCOUNT_KEY not in account or not recovery_queue.enabled():
+        return {}
+    if failure and str(failure.get("category") or "") not in recovery_queue._ACCOUNT_CATEGORIES:
+        return {}
+    try:
+        status, planned, _ = recovery_queue._account_row(account, now)
+    except (TypeError, OverflowError):
+        return _recovery_display({}, now)
+    if status == "bad":
+        return _recovery_display({}, now)
+    if status != "current":
+        return {}
+    # Only the plan for this incident can replace its default cooldown.
+    if failure and (
+        failure.get("category") != planned.get("category")
+        or _parse_sent_at(failure.get("lastAttemptAt"), now.tzinfo)
+        != _parse_sent_at(planned.get("sourceAt"), now.tzinfo)
+    ):
+        return {}
+    return _recovery_display(planned, now)
+
+
+def _add_target_recovery(account, failures, now):
+    if not failures or recovery_queue.KEY not in account or not recovery_queue.enabled():
+        return
+    # Resolving historical aliases may update the in-memory queue. Keep those
+    # changes out of the account supplied to this read-only view.
+    snapshot = deepcopy(account)
+    risk_paused = streak_state.platform_risk_active(account, now) or streak_state.refusal_8101_active(account, now)
+    for item in failures:
+        if item["category"] != "send_rejected":
+            continue
+        try:
+            row = recovery_queue.target_entry(snapshot, item["target"], now)
+        except (TypeError, OverflowError):
+            # A malformed identity list must not take down the console.
+            continue
+        if not row or row.get("kind") != "refusal" or row.get("state") != "waiting":
+            continue
+        if _parse_sent_at(row.get("sourceAt"), now.tzinfo) != _parse_sent_at(item.get("lastAttemptAt"), now.tzinfo):
+            continue
+        info = _recovery_display(row, now)
+        reason = "platform_risk" if risk_paused else recovery_queue.get_automatic_retry_block_reason(row, now)
+        info["automaticRetryBlockReason"] = reason or ""
+        if reason:
+            info["state"] = "blocked"
+            info["message"] = {
+                "platform_risk": "账号因平台风险暂停自动发送，请核对账号状态。",
+                "automatic_retry_budget_exhausted": "已达到自动补试次数上限。",
+                "automatic_retry_deadline_exceeded": "已超出自动补试时段。",
+            }.get(reason, "自动补试策略无效，请检查设置。")
+        item["recovery"] = info
+
+
+def _account_blocked_target_status(account, item, account_failure, now, recovery=None):
     blocked_item = dict(item)
     target_name = str(blocked_item.get("target") or "")
     account_failure_affected = any(
@@ -1413,6 +1487,9 @@ def _account_blocked_target_status(account, item, account_failure, now):
             ),
         }
     )
+    if recovery:
+        blocked_item["cooldownRemainingSeconds"] = recovery["remainingSeconds"]
+        blocked_item["skipReason"] = recovery["message"]
     return blocked_item
 
 
@@ -1680,25 +1757,33 @@ def _build_target_status(account, target_name, now, send_window):
         return _finalize_target_status(item, now)
     if streak_state.is_send_confirmed(account, target_name, now):
         state_sent_at = _parse_sent_at(state.get("sentAt"), now.tzinfo)
+        # A receipt prevents duplicate sends but does not prove a page echo.
+        receipt_only = (
+            state.get("confirmationLevel") == "receipt_only" and state.get("needsVerification") is True
+        ) or (
+            receipt_only_today(history_entry, now) and (not state_sent_at or sent_at == state_sent_at)
+        )
         item.update(
             {
-                "status": "sent",
+                "status": "sent_receipt_only" if receipt_only else "sent",
                 "message": str(history_entry.get("message") or ""),
                 "sentAt": (
                     state_sent_at.isoformat(timespec="seconds")
                     if state_sent_at
                     else (sent_at.isoformat(timespec="seconds") if sent_at else "")
                 ),
-                "confirmationLevel": "strong",
+                "confirmationLevel": "receipt_only" if receipt_only else "strong",
                 "confirmationSource": str(
                     state.get("confirmationSource") or "protocol_send_receipt"
                 ),
                 "confirmationDetail": str(state.get("lastEvidenceDetail") or ""),
-                "needsVerification": False,
+                "needsVerification": receipt_only,
+                "skipReason": "请先核对聊天记录。" if receipt_only else "",
             }
         )
         return _finalize_target_status(item, now)
-    if _history_entry_is_strong_confirmed(history_entry, sent_at, now):
+    history_receipt_only = receipt_only_today(history_entry, now)
+    if not history_receipt_only and _history_entry_is_strong_confirmed(history_entry, sent_at, now):
         item.update(
             {
                 "status": "sent",
@@ -1756,10 +1841,11 @@ def _build_target_status(account, target_name, now, send_window):
         return _finalize_target_status(item, now)
 
     if sent_at and sent_at.date() == now.date():
-        confirmation_level = str(history_entry.get("confirmationLevel") or "legacy")
+        receipt_only = history_receipt_only
+        confirmation_level = "receipt_only" if receipt_only else str(history_entry.get("confirmationLevel") or "legacy")
         confirmation_source = str(history_entry.get("confirmationSource") or "legacy_sentAt_only")
         confirmation_detail = str(history_entry.get("confirmationDetail") or "")
-        legacy_unverified = not history_entry.get("confirmationLevel")
+        legacy_unverified = not receipt_only and not history_entry.get("confirmationLevel")
         if legacy_unverified:
             confirmation_detail = confirmation_detail or "旧格式发送账本缺少强确认字段，已降级为待核验。"
         # Only a real weak-evidence send counts as "sent with page echo"; a record
@@ -1775,7 +1861,7 @@ def _build_target_status(account, target_name, now, send_window):
             {
                 "status": (
                     "sent_receipt_only"
-                    if confirmation_level == "receipt_only"
+                    if receipt_only
                     else ("sent_page_echo" if page_echo_evidence else "unconfirmed")
                 ),
                 "message": str(history_entry.get("message") or failure_entry.get("message") or ""),
@@ -1797,7 +1883,7 @@ def _build_target_status(account, target_name, now, send_window):
                 "confirmationDetail": confirmation_detail,
                 "needsVerification": True,
                 "legacyUnverified": legacy_unverified,
-                "skipReason": (
+                "skipReason": "请先核对聊天记录。" if receipt_only else (
                     "今日已发出（仅页面回显），明日可重试；不确定可点“不确定，重发”"
                     if page_echo_evidence
                     else "发送记录缺少任何证据，可重试或点“待核验”重发"
@@ -1898,7 +1984,8 @@ def get_send_console_snapshot(account_refs=None):
         if account.get("enabled", True) and (allowed_refs is None or account.get("account_ref") in allowed_refs)
     ]
     send_window = _normalize_send_window()
-    now = datetime.now(_schedule_timezone())
+    zone = streak_state._state_schedule_timezone()
+    now = datetime.now(zone).astimezone(zone)
 
     summary = {
         "enabled_accounts": len(accounts),
@@ -1936,9 +2023,10 @@ def get_send_console_snapshot(account_refs=None):
         # the "sent" side of the board, not to "needs attention".
         page_echo_targets = [item for item in statuses if item["status"] == "sent_page_echo"]
         receipt_only_targets = [item for item in statuses if item["status"] == "sent_receipt_only"]
-        sent_targets = confirmed_targets + page_echo_targets
+        sent_targets = confirmed_targets + page_echo_targets + receipt_only_targets
         unconfirmed_targets = [item for item in statuses if item["status"] == "unconfirmed"]
         failed_targets = [item for item in statuses if item["status"] == "failed"]
+        _add_target_recovery(account, failed_targets, now)
         account_health = dict(account.get("account_health") or {})
         preflight_failed = account_health.get("healthy") is False
         account_failure = _account_failure_entry_today(account, now)
@@ -1947,6 +2035,9 @@ def get_send_console_snapshot(account_refs=None):
             now,
             account_failure_pause_after,
         )
+        recovery = _console_account_recovery(account, account_failure, now)
+        if recovery:
+            failure_paused = recovery["state"] != "elapsed"
         account_paused = bool(failure_paused or preflight_failed)
         pause_entry = (
             account_failure
@@ -1966,7 +2057,9 @@ def get_send_console_snapshot(account_refs=None):
         if account_paused:
             account_blocked_targets = [
                 _finalize_target_status(
-                    _account_blocked_target_status(account, item, pause_entry, now),
+                    _account_blocked_target_status(
+                        account, item, pause_entry, now, recovery if failure_paused else None
+                    ),
                     now,
                 )
                 for item in statuses
@@ -2080,6 +2173,7 @@ def get_send_console_snapshot(account_refs=None):
                 "last_unconfirmed_reason": unconfirmed_targets[0]["reason"] if unconfirmed_targets else "",
                 "failure_queue": dict(account.get("failure_queue") or {}),
                 "account_failure": account_failure,
+                "account_recovery": recovery,
                 "account_paused": account_paused,
                 "account_failure_pause_after": account_failure_pause_after,
                 "state": account_state,
@@ -2127,6 +2221,7 @@ def get_overview_snapshot(account_refs=None):
         accounts.append(
             {
                 "uniqueId": row["unique_id"],
+                "recordRef": row.get("account_ref", ""),
                 "displayName": row["username"],
                 "state": row["state"],
                 "total": row["total_targets"],

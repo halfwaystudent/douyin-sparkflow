@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from fastapi.testclient import TestClient
 
 from core import recovery_queue, streak_state
-from webui import app as web_app, ops
+from webui import app as web_app, ops, v3view
 from webui.app_helpers import manual_retry_evidence, manual_retry_requires_ack
 
 
@@ -102,6 +102,70 @@ class ConsoleReviewTests(unittest.TestCase):
         self.assertEqual({}, result["account_recovery"])
         self.assertEqual(8 * 60, result["account_blocked_targets"][0]["cooldownRemainingSeconds"])
 
+    def test_expired_plan_cannot_clear_a_newer_account_failure(self):
+        row = account()
+        source = NOW - timedelta(minutes=95)
+        recovery_queue.schedule_account(row, NOW, source, "browser_stage_timeout")
+        row["account_failure"] = {"category": "browser_stage_timeout", "attemptCount": 2,
+                                  "lastAttemptAt": (NOW - timedelta(minutes=5)).isoformat()}
+        result = self.snapshot(row)["accounts"][0]
+        self.assertTrue(result["account_paused"])
+        self.assertEqual({}, result["account_recovery"])
+        self.assertEqual(55 * 60, result["account_blocked_targets"][0]["cooldownRemainingSeconds"])
+
+    def test_old_receipt_does_not_downgrade_a_new_confirmation(self):
+        row = account()
+        streak_state.mark_send_confirmed(row, TARGET, strategy="browser", run_id="new", now=NOW)
+        row["message_history"] = {TARGET: {"sentAt": (NOW - timedelta(minutes=1)).isoformat(),
+                                            "status": "sent_receipt_only", "confirmationLevel": "receipt_only"}}
+        result = self.snapshot(row)["accounts"][0]
+        self.assertEqual([], result["receipt_only_targets"])
+        self.assertEqual([TARGET], [item["target"] for item in result["confirmed_targets"]])
+
+    def test_waiting_plan_cannot_hide_a_login_failure(self):
+        row = account()
+        source = NOW - timedelta(minutes=5)
+        recovery_queue.schedule_account(row, NOW, source, "browser_stage_timeout")
+        row["account_failure"] = {"category": "login_required", "attemptCount": 2,
+                                  "lastAttemptAt": source.isoformat()}
+        result = self.snapshot(row)["accounts"][0]
+        self.assertEqual({}, result["account_recovery"])
+        self.assertIn("重新登录", result["account_blocked_targets"][0]["skipReason"])
+
+    def test_stale_or_malformed_refusal_plan_does_not_advertise_a_retry(self):
+        row = account()
+        recovery_queue.schedule_target(row, TARGET, NOW, NOW - timedelta(minutes=5), "refusal")
+        streak_state.mark_failed(row, TARGET, category="send_rejected", reason="fixture",
+                                 retryable=False, now=NOW)
+        row["failure_queue"] = {TARGET: {"category": "send_rejected", "lastAttemptAt": NOW.isoformat()}}
+        result = self.snapshot(row)["accounts"][0]["failed_targets"][0]
+        self.assertNotIn("recovery", result)
+        row[recovery_queue.KEY] = {"broken": {"identityRefs": [[]]}}
+        result = self.snapshot(row)["accounts"][0]["failed_targets"][0]
+        self.assertNotIn("recovery", result)
+
+    def test_history_only_receipt_does_not_suggest_resending(self):
+        row = account()
+        row["message_history"] = {TARGET: {"sentAt": NOW.isoformat(), "status": "sent_receipt_only",
+                                           "confirmationLevel": "receipt_only", "needsVerification": True}}
+        result = self.snapshot(row)["accounts"][0]["receipt_only_targets"][0]
+        self.assertTrue(result["needsVerification"])
+        self.assertIn("核对聊天记录", result["skipReason"])
+
+    def test_receipt_without_history_stays_unconfirmed_on_dashboard(self):
+        row = account()
+        streak_state.mark_send_confirmed(row, TARGET, strategy="browser", run_id="fixture", now=NOW)
+        ref = streak_state.resolve_target_ref(row, TARGET)
+        row["target_states"][ref].update(confirmationLevel="receipt_only", needsVerification=True)
+        snapshot = self.snapshot(row)
+        with patch.object(v3view.personal_streak, "unified_schedule_enabled", return_value=False), \
+                patch.object(v3view.tasks, "manual_send_bucket", return_value=None):
+            view = v3view.dashboard_view([row], snapshot, {}, False)
+        self.assertEqual(0, view["done"])
+        item = view["groups"][0]["targetRows"][0]
+        self.assertEqual(("已收回执", "warn"), (item["sendLabel"], item["sendCls"]))
+        self.assertFalse(item["canRetry"])
+
     def test_refusal_queue_reports_actual_eligibility_and_budget_or_deadline(self):
         row = account()
         source = NOW - timedelta(minutes=10)
@@ -121,6 +185,10 @@ class ConsoleReviewTests(unittest.TestCase):
         self.config["automaticRecovery"] = {"enabled": True}
         result = self.snapshot(row, NOW + timedelta(hours=1))["accounts"][0]["failed_targets"][0]
         self.assertIn("等待下一轮调度", result["recovery"]["message"])
+        row["refusal_8101_until"] = (NOW + timedelta(hours=3)).isoformat()
+        result = self.snapshot(row, NOW + timedelta(hours=1))["accounts"][0]["failed_targets"][0]
+        self.assertEqual("blocked", result["recovery"]["state"])
+        self.assertIn("暂停", result["recovery"]["message"])
 
     def test_ledger_day_beats_snapshot_clock_on_opposite_side_of_midnight(self):
         # Same UTC date, different Shanghai calendar days: not today's barrier.
@@ -154,6 +222,9 @@ class ConsoleReviewTests(unittest.TestCase):
         }
         snapshot = self.snapshot(row)
         result = snapshot["accounts"][0]
+        self.assertEqual(3, snapshot["summary"]["today_sent_targets"])
+        self.assertEqual(1, snapshot["summary"]["today_confirmed_targets"])
+        self.assertTrue(result["receipt_only_targets"][0]["needsVerification"])
         for key, target in [("receipt_only_targets", "Accepted"), ("page_echo_targets", "Echo"),
                             ("unconfirmed_targets", "Unknown"), ("failed_targets", "Rejected"),
                             ("confirmed_targets", "Strong")]:
@@ -246,16 +317,22 @@ class ManualRetryConfirmationTests(unittest.TestCase):
             protocol.assert_not_awaited()
             report.assert_not_called()
 
-    def test_dry_run_and_platform_risk_under_lock_block_both_channels(self):
-        risk = dict(account(), platform_risk_until="2099-01-01T00:00:00+00:00")
-        for rows, config, locked in (([account()], {"protocolDryRun": True}, False),
-                                     ([account(), risk], {"useProtocolSender": True}, True)):
-            response, browser, protocol, report, lock = self.post(rows, {ACK: "yes"}, config=config)
-            self.assertEqual(303, response.status_code)
-            self.assertEqual(lock.called, locked)
-            browser.assert_not_awaited()
-            protocol.assert_not_awaited()
-            report.assert_not_called()
+    def test_dry_run_and_new_platform_risk_under_lock_block_both_channels(self):
+        for protocol_enabled in (False, True):
+            for field in (None, "platform_risk_until", "refusal_8101_until"):
+                with self.subTest(protocol=protocol_enabled, field=field):
+                    fresh = account()
+                    if field:
+                        fresh[field] = "2099-01-01T00:00:00+00:00"
+                    config = {"protocolDryRun": not field, "useProtocolSender": protocol_enabled}
+                    response, browser, protocol, report, lock = self.post(
+                        [account(), fresh, fresh, fresh], {ACK: "yes"}, config=config
+                    )
+                    self.assertEqual(303, response.status_code)
+                    self.assertEqual(lock.called, bool(field))
+                    browser.assert_not_awaited()
+                    protocol.assert_not_awaited()
+                    report.assert_not_called()
 
     def test_known_refusal_requires_no_unknown_confirmation(self):
         row = account()
