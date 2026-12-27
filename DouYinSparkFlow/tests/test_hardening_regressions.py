@@ -997,6 +997,8 @@ class RuntimeHardeningTests(unittest.TestCase):
         class FakeContext:
             def __init__(self):
                 self.page = FakePage()
+                self.route = AsyncMock()
+                self.route_web_socket = AsyncMock()
 
             def set_default_navigation_timeout(self, value):
                 del value

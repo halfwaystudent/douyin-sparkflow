@@ -1855,7 +1855,7 @@ def _build_target_status(account, target_name, now, send_window):
             not legacy_unverified
             and confirmation_level == "weak"
             and confirmation_source
-            not in ("", "legacy_sentAt_only", "manual_reset")
+            not in ("", "legacy_sentAt_only", "manual_reset", "native_emoji_pending")
         )
         item.update(
             {

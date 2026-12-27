@@ -1233,13 +1233,14 @@ class LoginDesktopQrPayloadTests(unittest.TestCase):
             response = self.client.get("/qr")
 
         body = response.json()
-        # 202 keeps the logged-in signal retryable through the WebUI proxy, which
-        # forwards JSON instead of wrapping non-202 responses as an image.
+        # The proxy relays JSON, but the page should not request another QR.
         self.assertEqual(202, response.status_code)
         self.assertEqual("qr_logged_in", body["state"])
         self.assertTrue(body["logged_in"])
-        self.assertTrue(body["retryable"])
-        self.assertIn("重置", body["message"])
+        self.assertFalse(body["retryable"])
+        self.assertFalse(body["reset"])
+        self.assertNotIn("重置", body["message"])
+        self.assertIn("已登录", body["message"])
 
     def test_qr_expired_is_not_retryable(self):
         class Candidate:

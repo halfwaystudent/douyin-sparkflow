@@ -60,8 +60,8 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         c=cfg.get_config(force_reload=True)
         c['dailySendWindow']['scheduleIntervalMinutes']=12
         cfg.save_config(c)
-        self.assertIn('12 分钟',ops.get_schedule_snapshot()['nextTriggerDisplay'])
-        self.assertIn('12 分钟',ops.preview_daily_schedule('10:00-20:00')['nextTriggerDisplay'])
+        self.assertIn('12-28',ops.get_schedule_snapshot()['nextTriggerDisplay'])
+        self.assertEqual('10:00-20:00/20m', ops.preview_daily_schedule('10:00-20:00/12m')['label'])
         self.assertEqual(u.next_check(START+timedelta(seconds=10)),START+timedelta(minutes=12))
         self.assertEqual(u.next_check(START-timedelta(seconds=10)),START)
         for i in range(10):

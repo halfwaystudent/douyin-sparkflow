@@ -3,7 +3,6 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
-import threading
 import unittest
 from unittest.mock import patch
 
@@ -128,7 +127,7 @@ class BindingStatusTests(unittest.TestCase):
         for secret in ("private-cookie", "private-verification-token", "Bob account", '"cookies"'):
             self.assertNotIn(secret, response.text)
 
-    def test_cookie_binding_never_clears_another_users_login_workspace(self):
+    def test_retired_cookie_binding_never_clears_another_users_login_workspace(self):
         alice = self.fixture.login()
         bob = self.fixture.login("bob", "Second-secret-2026!")
         with tempfile.TemporaryDirectory() as directory, patch.object(login_lock, "LOCK_PATH", Path(directory) / "workspace.json"):
@@ -136,36 +135,44 @@ class BindingStatusTests(unittest.TestCase):
                 opened = bob.post("/login-desktop/open", data={"csrf_token": self.fixture.token(bob), "mode": "add"})
             self.assertEqual(200, opened.status_code)
             ticket = opened.json()["workspace"]["ticket"]
-            verified = (True, "", {"username": "New account", "display_id": "", "trusted": TRUSTED}, "")
-            with patch.object(app_module, "verify_login_result", return_value=verified), patch.object(app_module, "call_login_desktop") as shared_browser:
-                response = alice.post("/accounts/cookies", data={"csrf_token": self.fixture.token(alice), "cookie_input": "sessionid=private-session; sid_guard=private-guard"})
-            self.assertEqual(200, response.status_code)
+            before = config.get_userData(force_reload=True)
+            with (
+                patch.object(app_module, "verify_login_result") as verify,
+                patch.object(app_module, "call_login_desktop") as shared_browser,
+            ):
+                response = alice.post("/accounts/cookies", data={
+                    "csrf_token": self.fixture.token(alice), "cookie_input": "sessionid=synthetic",
+                })
+            self.assertEqual(404, response.status_code)
+            self.assertEqual(before, config.get_userData(force_reload=True))
+            verify.assert_not_called()
             shared_browser.assert_not_called()
             active = login_lock.get_lock()
             self.assertEqual("bob", active["username"])
             self.assertEqual(ticket, active["ticket"])
 
-    def test_cookie_verification_rejects_extra_browser_start_while_busy(self):
+    def test_busy_workspace_queues_another_user_without_starting_another_browser(self):
         alice = self.fixture.login()
         bob = self.fixture.login("bob", "Second-secret-2026!")
-        alice_form = {"csrf_token": self.fixture.token(alice), "cookie_input": "sessionid=synthetic"}
-        bob_form = {"csrf_token": self.fixture.token(bob), "cookie_input": "sessionid=other-synthetic"}
-        started, release = threading.Event(), threading.Event()
-        async def blocked(*args, **kwargs):
-            started.set()
-            await asyncio.to_thread(release.wait, 3)
-            return False, "synthetic network problem", {}, "network_unavailable"
-        with patch.object(app_module, "verify_login_result", side_effect=blocked) as verify, ThreadPoolExecutor(max_workers=1) as pool:
-            first = pool.submit(alice.post, "/accounts/cookies", data=alice_form)
-            try:
-                self.assertTrue(started.wait(2))
-                second = bob.post("/accounts/cookies", data=bob_form)
-                self.assertEqual(429, second.status_code)
-                self.assertEqual("5", second.headers["retry-after"])
-                self.assertEqual(1, verify.call_count)
-            finally:
-                release.set()
-            self.assertEqual(400, first.result(timeout=5).status_code)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(login_lock, "LOCK_PATH", Path(directory) / "workspace.json"),
+            patch.object(app_module, "call_login_desktop", return_value={"ok": True}) as desktop,
+        ):
+            active = alice.post("/login-desktop/open", data={"csrf_token": self.fixture.token(alice), "mode": "add"})
+            self.assertEqual(200, active.status_code)
+            first_ticket = active.json()["workspace"]["ticket"]
+            queued = bob.post("/login-desktop/open", data={"csrf_token": self.fixture.token(bob), "mode": "add"})
+            self.assertEqual(202, queued.status_code)
+            second = queued.json()["workspace"]
+            self.assertEqual("queued", second["state"])
+            self.assertEqual(1, second["position"])
+            self.assertNotEqual(first_ticket, second["ticket"])
+            state = login_lock.get_workspace_state()
+            self.assertEqual("alice", state["active"]["username"])
+            self.assertEqual(first_ticket, state["active"]["ticket"])
+            self.assertEqual([("bob", second["ticket"])], [(r["username"], r["ticket"]) for r in state["queue"]])
+            self.assertEqual(["/open-login"], [call.args[0] for call in desktop.call_args_list])
 
     def test_legacy_auto_match_that_creates_a_separate_account_claims_the_new_ref(self):
         alice = self.fixture.login()

@@ -97,14 +97,10 @@ class SaveGuards(unittest.TestCase):
                 self.assertEqual(0, store.writes)
 
 
-class CookieGuards(f._CookieRouteBase):
+class WorkspaceGuards(f._WorkspaceSaveBase):
     def post(self, *, cookie='sessionid=synthetic; sid_guard=g', extra=None, verify=None, operator=None, exported_username='火花号'):
-        operator = operator or self._principal()
-        answer = (True, '', {'unique_id': f.UID, 'display_id': 'abc_123', 'username': exported_username, 'trusted': f.trusted()}, '')
-        data = {'csrf_token': 't', 'cookie_input': cookie, 'relogin_unique_id': '31415926535'}
-        data.update(extra or {})
-        with (patch.object(app, 'current_principal', side_effect=lambda req: operator), patch.object(app, 'validate_csrf', return_value=True), patch.object(app, 'verify_login_result', new=AsyncMock(side_effect=verify) if verify else AsyncMock(return_value=answer)), patch.object(identity, 'fetch_trusted_identity', side_effect=identity.IdentityUnavailable('synthetic expired')), patch.object(app, 'call_login_desktop', return_value={'ok': True})):
-            return self.client.post('/accounts/cookies', data=data)
+        return self._post(operator or self._principal(), cookie_input=cookie, extra=extra,
+                          verify=verify, exported_username=exported_username)
 
     def ask(self, operator=None):
         response = self.post(operator=operator)

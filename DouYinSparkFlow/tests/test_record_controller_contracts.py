@@ -23,19 +23,37 @@ class RecordPickerEndpointTests(unittest.IsolatedAsyncioTestCase):
    self.assertIn('/accounts/1/'+kind+'/refresh/status?ref=demo-record&generation=demo-generation',urls)
    self.assertIn('/accounts/1/'+kind+'/refresh/async?ref=demo-record&generation=demo-generation',urls)
 
-class CookieRecordPayloadTests(unittest.IsolatedAsyncioTestCase):
- async def asyncSetUp(self):
-  self.fixture=login_fixtures.WorkspaceLifecycleBrowserTests();await self.fixture.asyncSetUp();self.addAsyncCleanup(self.fixture.asyncTearDown)
-  self.page=self.fixture.page
-  await self.page.evaluate("""() => {
-   document.body.insertAdjacentHTML('beforeend',`<section data-cookie-login><textarea data-cookie-input>sessionid=synthetic</textarea><input data-cookie-display-name><input type="checkbox" data-cookie-relogin-mode checked><label data-cookie-relogin-row><select data-cookie-relogin-select><option value="a1" data-unique-id="111" data-login-generation="gen-a1">First demo</option><option value="a3" data-unique-id="111" data-login-generation="gen-a3" selected>Second demo</option></select></label><button data-cookie-login-submit>Save</button><p data-cookie-login-status></p></section>`);
-   const prior=window.fetch;window.cookieFields=[];
-   window.fetch=(url,options={})=>{if(url==='/accounts/cookies'){cookieFields.push(Object.fromEntries(options.body.entries()));return Promise.resolve(jsonResponse({ok:false,error:'synthetic boundary reached'},{status:400}));}return prior(url,options);};
-  }""")
- async def test_served_cookie_controller_submits_platform_id_ref_and_generation(self):
-  await self.page.add_script_tag(path=str(STATIC/'login-workspace.js'))
-  await self.page.locator('[data-cookie-login-submit]').click();await self.page.wait_for_function('cookieFields.length===1')
-  fields=await self.page.evaluate('cookieFields[0]')
-  self.assertEqual('111',fields['relogin_unique_id']);self.assertEqual('a3',fields['relogin_account_ref']);self.assertEqual('gen-a3',fields['login_generation'])
+class WorkspaceRecordPayloadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_served_relogin_controller_submits_platform_id_ref_and_generation(self):
+        fixture = login_fixtures.WorkspaceLifecycleBrowserTests()
+        await fixture.asyncSetUp()
+        self.addAsyncCleanup(fixture.asyncTearDown)
+        page = fixture.page
+        await page.evaluate("""() => {
+          for (const button of document.querySelectorAll('.login-desktop-open,.login-desktop-save')) {
+            Object.assign(button.dataset, {
+              reloginUniqueId:'111', reloginAccountRef:'a3', loginGeneration:'gen-a3',
+            });
+          }
+          const prior = window.fetch;
+          window.requests = [];
+          window.fetch = (url, options={}) => {
+            if (url === '/login-desktop/open' || url === '/login-desktop/save') {
+              requests.push(Object.fromEntries(options.body.entries()));
+            }
+            return prior(url, options);
+          };
+        }""")
+        await page.add_script_tag(path=str(STATIC / 'login-workspace.js'))
+        await fixture.open(logged_in=True)
+        await page.locator('.login-desktop-save').click()
+        opened, saved = await page.evaluate('requests')
+        self.assertEqual('relogin', opened['mode'])
+        self.assertEqual(login_fixtures.TICKET, saved['ticket'])
+        for fields in (opened, saved):
+            self.assertEqual('111', fields['relogin_unique_id'])
+            self.assertEqual('a3', fields['relogin_account_ref'])
+            self.assertEqual('gen-a3', fields['login_generation'])
+        self.assertEqual([], await fixture.calls('/accounts/cookies'))
 
 if __name__=='__main__':unittest.main()

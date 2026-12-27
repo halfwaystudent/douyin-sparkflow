@@ -41,7 +41,7 @@ class SetupLifecycleTests(unittest.TestCase):
 
         accounts = self.client.get("/accounts")
         self.assertNotIn("返回引导继续下一步", accounts.text)
-        self.assertIn('href="/setup"', accounts.text)
+        self.assertIn('href="/setup"', self.client.get("/me").text)
 
     def test_explicit_restart_keeps_banner_only_until_finish(self):
         form = self.finish_form("/setup?restart=1&step=4")

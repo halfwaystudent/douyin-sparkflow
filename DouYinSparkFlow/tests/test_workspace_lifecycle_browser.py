@@ -270,6 +270,31 @@ class WorkspaceLifecycleBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.page.clock.run_for(60050)
         self.assertEqual(1, len(await self.calls("/qr/refresh")))
 
+    async def test_profile_hint_cannot_enable_save_and_login_discards_late_qr(self):
+        await self.page.evaluate("""() => {
+          const prior = reply;
+          window.reply = url => {
+            if (url !== '/login-desktop/open') return prior(url);
+            serverWorkspace = {...activeWorkspace};
+            return jsonResponse({ok:true,workspace:serverWorkspace,
+              desktop:{profile_mode:'account',reusable_session:true,logged_in:false}});
+          };
+          pending['/login-desktop/qr'] = [];
+          ignoreAbort = true;
+        }""")
+        await self.app()
+        await self.open()
+        await self.page.clock.run_for(501)
+        self.assertTrue(await self.page.locator(".login-desktop-save").is_hidden())
+        self.assertEqual(1, len(await self.calls("/login-desktop/qr")))
+        await self.page.evaluate("loggedIn=true")
+        await self.page.clock.run_for(21001)
+        self.assertTrue(await self.page.locator(".login-desktop-save").is_visible())
+        await self.page.evaluate("pending['/login-desktop/qr'].shift().resolve(new Response(screenBlob()))")
+        await self.page.clock.run_for(31001)
+        self.assertIsNone(await self.page.locator("[data-qr-img]").get_attribute("src"))
+        self.assertEqual(1, len(await self.calls("/login-desktop/qr")))
+
     async def test_logged_in_hint_survives_countdown_and_heartbeat(self):
         await self.app()
         await self.open()

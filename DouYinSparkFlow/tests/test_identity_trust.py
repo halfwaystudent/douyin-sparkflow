@@ -21,7 +21,7 @@ from core import login as login_module
 from core import streak_state
 from webui import app as app_module
 from webui import ops as ops_module
-from webui import users as users_module
+from webui import users as users_module, login_lock
 
 UID = "2718281828459045"
 OTHER_UID = "9999999999999999"
@@ -460,8 +460,8 @@ class BackgroundVerificationTests(unittest.TestCase):
         self.assertEqual("unverified", identity.identity_state(saved))
 
 
-class _CookieRouteBase(unittest.TestCase):
-    """Isolated stores and helpers for the /accounts/cookies route tests."""
+class _WorkspaceSaveBase(unittest.TestCase):
+    """Isolated stores and helpers for the /login-desktop/save route tests."""
 
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -483,6 +483,7 @@ class _CookieRouteBase(unittest.TestCase):
             patch.object(config_module, "get_environment", return_value=config_module.Environment.LOCAL),
             patch.object(config_module, "users_data_path", return_value=self.accounts_path),
             patch.object(users_module, "USERS_FILE", self.users_path),
+            patch.object(login_lock, "LOCK_PATH", root / "workspace.json"),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -496,25 +497,46 @@ class _CookieRouteBase(unittest.TestCase):
     def _principal(self, username="zxb", refs=("acc-1",), session="s-1"):
         return {"username": username, "role": "user", "account_refs": list(refs), "session_id": session}
 
-    def _post(self, principal, *, uid=UID, extra=None, old_login_uid=None, cookie_input=None):
-        verified = (True, "", {"unique_id": uid, "display_id": "abc_123", "username": "火花号", "trusted": trusted(uid)}, "")
+    def _post(self, principal, *, uid=UID, extra=None, old_login_uid=None,
+              cookie_input=None, display_id="abc_123", exported_username="火花号",
+              verify=None, relogin_id="31415926535"):
+        """Exercise the current save route with a synthetic owned desktop export."""
+        data = {"csrf_token": "t", "ticket": "fixture-ticket", "relogin_unique_id": relogin_id}
+        data.update(extra or {})
+        rows = json.loads(self.accounts_path.read_text(encoding="utf-8"))
+        target = next((row for row in rows if row["unique_id"] == data["relogin_unique_id"]), None)
+        lease = {
+            "username": principal["username"], "session_id": principal["session_id"],
+            "ticket": data["ticket"], "mode": "relogin" if target else "add",
+            "account_ref": target["account_ref"] if target else "",
+            "login_generation": identity.account_login_generation(target or {}),
+        }
+        candidate = cookies(cookie_input or COOKIE_SECRET)
+        exported = {"username": exported_username, "display_id": display_id, "cookies": candidate}
 
-        def fetch(cookie_list, **_kwargs):
+        def fetch(cookie_list, **kwargs):
+            if cookie_list == candidate:
+                if verify:
+                    verify()
+                if not uid:
+                    raise identity.IdentityUnavailable("暂时无法核实账号身份")
+                return trusted(uid)
             if old_login_uid is None:
                 raise identity.IdentityUnavailable("old login expired")
             return trusted(old_login_uid)
 
-        data = {"csrf_token": "t", "cookie_input": cookie_input or f"sessionid={COOKIE_SECRET}; sid_guard=g", "relogin_unique_id": "31415926535"}
-        data.update(extra or {})
+        async def pending_check(*args, **kwargs):
+            await asyncio.Event().wait()
+
         with (
-            patch.object(app_module, "current_user", return_value=principal["username"]),
             patch.object(app_module, "current_principal", return_value=principal),
             patch.object(app_module, "validate_csrf", return_value=True),
-            patch.object(app_module, "verify_login_result", new=AsyncMock(return_value=verified)),
+            patch.object(app_module, "get_login_lock", return_value=lease),
             patch.object(app_module.account_identity, "fetch_trusted_identity", side_effect=fetch),
-            patch.object(app_module, "call_login_desktop", return_value={"ok": True}),
+            patch.object(app_module, "verify_account_session", side_effect=pending_check),
+            patch.object(app_module, "call_login_desktop", return_value={"ok": True, "result": exported}),
         ):
-            return self.client.post("/accounts/cookies", data=data)
+            return self.client.post("/login-desktop/save", data=data)
 
     def _row(self):
         return json.loads(self.accounts_path.read_text(encoding="utf-8"))[0]
@@ -534,8 +556,8 @@ class _CookieRouteBase(unittest.TestCase):
 
 
 
-class CookieRouteConfirmationTests(_CookieRouteBase):
-    """The one-time migration confirmation, driven through /accounts/cookies."""
+class WorkspaceConfirmationTests(_WorkspaceSaveBase):
+    """The one-time migration confirmation, driven through /login-desktop/save."""
 
     def test_confirmed_migration_binds_once_and_cannot_be_replayed(self):
         token = self._ask()
@@ -595,49 +617,23 @@ class CookieRouteConfirmationTests(_CookieRouteBase):
 
     def test_unreadable_new_identity_is_retryable_and_writes_nothing(self):
         before = self._row()
-        unverified = (False, "暂时无法核实账号身份", {"unique_id": "", "username": "", "display_id": "", "trusted": {}}, identity.CATEGORY_IDENTITY_UNVERIFIED)
-        with (
-            patch.object(app_module, "current_user", return_value="zxb"),
-            patch.object(app_module, "current_principal", return_value=self._principal()),
-            patch.object(app_module, "validate_csrf", return_value=True),
-            patch.object(app_module, "verify_login_result", new=AsyncMock(return_value=unverified)),
-        ):
-            response = self.client.post(
-                "/accounts/cookies",
-                data={"csrf_token": "t", "cookie_input": f"sessionid={COOKIE_SECRET}; sid_guard=g"},
-            )
+        response = self._post(self._principal(), uid=None)
         body = response.json()
-        self.assertEqual(400, response.status_code)
+        self.assertEqual(503, response.status_code)
+        self.assertFalse(body["binding_pending"])
         self.assertTrue(body["retryable"])
         self.assertEqual("身份暂时无法核实", body["categoryLabel"])
         self.assertNotEqual(app_module.CATEGORY_LOGIN_REQUIRED, body["category"])
         self.assertEqual(before, self._row())
 
 
-class ReviewFollowUpTests(_CookieRouteBase):
+class ReviewFollowUpTests(_WorkspaceSaveBase):
     """Cases found in the independent review of the fix candidate."""
 
     def _post_plain(self, principal, *, display_id, old_login_uid):
-        verified = (True, "", {"unique_id": UID, "display_id": display_id, "username": "火花号", "trusted": trusted()}, "")
-
-        def fetch(cookie_list, **_kwargs):
-            if old_login_uid is None:
-                raise identity.IdentityUnavailable("old login expired")
-            return trusted(old_login_uid)
-
         def post(extra=None):
-            data = {"csrf_token": "t", "cookie_input": f"sessionid={COOKIE_SECRET}; sid_guard=g"}
-            data.update(extra or {})
-            with (
-                patch.object(app_module, "current_user", return_value=principal["username"]),
-                patch.object(app_module, "current_principal", return_value=principal),
-                patch.object(app_module, "validate_csrf", return_value=True),
-                patch.object(app_module, "verify_login_result", new=AsyncMock(return_value=verified)),
-                patch.object(app_module.account_identity, "fetch_trusted_identity", side_effect=fetch),
-                patch.object(app_module, "call_login_desktop", return_value={"ok": True}),
-            ):
-                return self.client.post("/accounts/cookies", data=data)
-
+            return self._post(principal, extra=extra, display_id=display_id,
+                              old_login_uid=old_login_uid, relogin_id="")
         return post
 
     def _rows(self):
@@ -693,11 +689,14 @@ class ReviewFollowUpTests(_CookieRouteBase):
         self.assertEqual(200, response.status_code, response.text)
         row = self._rows()[0]
         self.assertNotIn("identity_mismatch", row)
-        self.assertNotIn("login_verification", row)
+        self.assertEqual("verifying", row["login_verification"]["state"])
+        self.assertNotEqual("t1", row["login_verification"]["token"])
         self.assertTrue(streak_state.preflight_account(row)["healthy"])
+        from core import session_check
+        self.assertFalse(session_check.current_sender(row, row))
 
 
-class ConfirmationCandidateTests(_CookieRouteBase):
+class ConfirmationCandidateTests(_WorkspaceSaveBase):
     """A confirmation must be bound to the whole candidate, not only the UID."""
 
     def test_a_same_uid_but_different_cookie_candidate_is_refused(self):
@@ -719,12 +718,12 @@ class ConfirmationCandidateTests(_CookieRouteBase):
         self.assertEqual(UID, identity.account_uid(self._row()))
 
 
-class SaveConcurrencyTests(_CookieRouteBase):
+class SaveConcurrencyTests(_WorkspaceSaveBase):
     """A record changed during the identity check must not be half-written."""
 
     def test_a_bound_target_changed_during_verification_is_refused(self):
-        # acc-1 is bound to UID; while this request is verifying the pasted
-        # cookie, another login writes new cookies to the same record.
+        # acc-1 is bound to UID; while this request is verifying the desktop
+        # export, another login writes new cookies to the same record.
         self.accounts_path.write_text(
             json.dumps([legacy_row(**bound())]), encoding="utf-8"
         )
@@ -733,29 +732,8 @@ class SaveConcurrencyTests(_CookieRouteBase):
             rows = json.loads(self.accounts_path.read_text(encoding="utf-8"))
             rows[0]["cookies"] = cookies("concurrent-login")
             self.accounts_path.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
-            return (
-                True,
-                "",
-                {"unique_id": UID, "display_id": "abc_123", "username": "火花号", "trusted": trusted()},
-                "",
-            )
 
-        with (
-            patch.object(app_module, "current_user", return_value="zxb"),
-            patch.object(app_module, "current_principal", return_value=self._principal()),
-            patch.object(app_module, "validate_csrf", return_value=True),
-            patch.object(app_module, "verify_login_result", new=AsyncMock(side_effect=concurrent_write)),
-            patch.object(app_module.account_identity, "fetch_trusted_identity", side_effect=lambda *a, **k: trusted()),
-            patch.object(app_module, "call_login_desktop", return_value={"ok": True}),
-        ):
-            response = self.client.post(
-                "/accounts/cookies",
-                data={
-                    "csrf_token": "t",
-                    "cookie_input": f"sessionid={COOKIE_SECRET}; sid_guard=g",
-                    "relogin_unique_id": "31415926535",
-                },
-            )
+        response = self._post(self._principal(), verify=concurrent_write)
         self.assertEqual(409, response.status_code, response.text)
         self.assertEqual("account_changed", response.json()["category"])
         # The concurrent login's cookies survive; this request wrote nothing.
@@ -768,29 +746,8 @@ class SaveConcurrencyTests(_CookieRouteBase):
 
         def concurrent_delete(*_args, **_kwargs):
             self.accounts_path.write_text("[]", encoding="utf-8")
-            return (
-                True,
-                "",
-                {"unique_id": UID, "display_id": "abc_123", "username": "火花号", "trusted": trusted()},
-                "",
-            )
 
-        with (
-            patch.object(app_module, "current_user", return_value="zxb"),
-            patch.object(app_module, "current_principal", return_value=self._principal()),
-            patch.object(app_module, "validate_csrf", return_value=True),
-            patch.object(app_module, "verify_login_result", new=AsyncMock(side_effect=concurrent_delete)),
-            patch.object(app_module.account_identity, "fetch_trusted_identity", side_effect=lambda *a, **k: trusted()),
-            patch.object(app_module, "call_login_desktop", return_value={"ok": True}),
-        ):
-            response = self.client.post(
-                "/accounts/cookies",
-                data={
-                    "csrf_token": "t",
-                    "cookie_input": f"sessionid={COOKIE_SECRET}; sid_guard=g",
-                    "relogin_unique_id": "31415926535",
-                },
-            )
+        response = self._post(self._principal(), verify=concurrent_delete)
         self.assertEqual(409, response.status_code, response.text)
         self.assertEqual("account_changed", response.json()["category"])
         self.assertEqual([], json.loads(self.accounts_path.read_text(encoding="utf-8")))

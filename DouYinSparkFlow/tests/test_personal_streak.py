@@ -166,7 +166,7 @@ class PersonalStreakTests(unittest.TestCase):
         self.assertTrue(streak.within_send_window(account, now=NOW + timedelta(minutes=30)))
         self.assertFalse(streak.within_send_window(account, now=NOW + timedelta(minutes=31)))
 
-    def test_browser_retry_uses_authorized_personal_timezone_through_disk_readback(self):
+    def test_personal_timezone_does_not_authorize_an_8610_retry(self):
         from zoneinfo import ZoneInfo
         from core import refusal_retry, streak_state, tasks
 
@@ -202,11 +202,11 @@ class PersonalStreakTests(unittest.TestCase):
             self.assertFalse(tasks._mark_browser_target_in_flight(
                 forged, "friend", run_id="forged-policy",
             ))
-            self.assertTrue(tasks._mark_browser_target_in_flight(scoped, "friend", run_id="real-file-policy"))
+            self.assertFalse(tasks._mark_browser_target_in_flight(scoped, "friend", run_id="real-file-policy"))
 
         reloaded = config.get_userData(force_reload=True)
         self.assertNotIn("_personal_scope", reloaded[0])
-        self.assertTrue(refusal_retry.used_today(
+        self.assertFalse(refusal_retry.used_today(
             reloaded[0], "friend", now, schedule_timezone=ZoneInfo("Asia/Tokyo"),
         ))
 
@@ -353,8 +353,8 @@ class PersonalStreakTests(unittest.TestCase):
         page = alice.get("/preferences/streak")
         self.assertIn('name="end_time"', page.text)
         self.assertIn('name="end_time" value="09:17"', page.text)
-        self.assertIn("不会展开", page.text)
-        self.assertIn("选择自定义则只发送下方文本，不与全局模板混用", page.text)
+        self.assertIn("<code>[API]</code> 按原样发送", page.text)
+        self.assertIn("只发给我的账号", page.text)
         self.assertIn('value="global">使用全局默认模板', page.text)
         self.assertIn('value="custom" selected', page.text)
 

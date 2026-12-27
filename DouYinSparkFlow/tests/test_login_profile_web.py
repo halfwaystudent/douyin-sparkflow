@@ -186,15 +186,13 @@ class ExistingAccountProfileWebTests(unittest.TestCase):
         self.assertIsNone(state["active"])
         self.assertEqual([], state["queue"])
 
-    def test_workspace_script_only_advertises_reuse_after_account_mode_and_does_not_auto_refresh_logged_in(self):
-        script = (Path(app_module.STATIC_DIR) / "login-workspace.js").read_text(encoding="utf-8")
-        self.assertIn("desktopState.profile_mode === \"account\" && desktopState.reusable_session === true", script)
-        self.assertIn("沿用账号浏览器环境，可保存登录态。", script)
-        self.assertIn('label.textContent = "重新扫码"', script)
-        qr = script[script.index("const refreshLoginQr"):script.index("const scheduleStatus")]
-        self.assertIn("data.logged_in || data.state === \"qr_logged_in\" || data.state === \"logged_in\"", qr)
-        self.assertIn("setQrButtons(\"刷新二维码\");", qr)
-        self.assertNotIn("已重置，正在生成新的二维码", qr)
+    def test_account_profile_alone_does_not_confirm_a_reusable_login(self):
+        desktop = {"ok": True, "profile_mode": "account", "logged_in": False, "reusable_session": False}
+        with patch.object(app_module, "call_login_desktop", return_value=desktop):
+            response = self.open_relogin()
+        self.assertEqual(200, response.status_code)
+        self.assertFalse(response.json()["desktop"]["logged_in"])
+        self.assertFalse(response.json()["desktop"]["reusable_session"])
 
 
 if __name__ == "__main__":

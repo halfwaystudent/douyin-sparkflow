@@ -185,7 +185,8 @@
     {% for row in ops.send_console.accounts if ops is defined and ops.send_console is defined %}
     <a class="v3-acct-mini" data-ref="{{ row.account_ref|default('') }}" data-total="{{ row.total_targets|default(0) }}" href="/today" style="border-radius:0">
       <span class="v3-avatar">{{ (row.username|default('抖'))[:1] }}</span>
-      <span class="v3-acct-copy"><b>{{ row.username|default('未命名账号') }}</b><small data-desc>今日记录</small></span>
+      <span class="v3-acct-copy"><b>{{ row.username|default('未命名账号') }}</b><small data-desc>今日记录</small>
+        {% if row.identity_state in ('conflict', 'unverified') %}<small class="status-chip {{ 'danger' if row.identity_state == 'conflict' else 'warning' }}" title="{{ row.identity_hint }}">{{ row.identity_label }}</small>{% endif %}</span>
       <span data-result class="v3-acct-count">已确认 {{ row.confirmed_targets|default([])|length }}/{{ row.total_targets|default(0) }}</span>
     </a>
     {% endfor %}

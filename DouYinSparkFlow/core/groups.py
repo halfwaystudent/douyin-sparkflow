@@ -251,7 +251,9 @@ async def fetch_account_groups(account):
                 await route.abort()
 
         await context.route('**/*', guard_write_routes)
-        await context.route_web_socket('**/*', im_ui.deny_refresh_socket)
+        route_web_socket = getattr(context, 'route_web_socket', None)
+        if route_web_socket is not None:
+            await route_web_socket('**/*', im_ui.deny_refresh_socket)
         page = await context.new_page(); await page.goto(CHAT_PAGE_URL, wait_until='commit', timeout=60000); await _wait_for_chat_or_login(page)
 
         # Reading group rows is not an account-identity proof. Do not publish

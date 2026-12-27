@@ -826,7 +826,9 @@ async def _verify_import_on_chat(page, context):
     # A new context blocks workers; the fallback neither opens a conversation
     # nor lets the page start a new outbound socket or messaging request.
     await page.route('**/*', guard)
-    await page.route_web_socket('**/*', im_ui.deny_refresh_socket)
+    route_web_socket = getattr(page, 'route_web_socket', None)
+    if route_web_socket is not None:
+        await route_web_socket('**/*', im_ui.deny_refresh_socket)
 
     async def read_list():
         await page.goto(CHAT_PAGE_URL, wait_until="commit", timeout=25_000)
@@ -951,7 +953,9 @@ async def _fetch_account_friends_once(
                     await route.abort()
 
             await context.route('**/*', guard_friend_refresh_routes)
-            await context.route_web_socket('**/*', im_ui.deny_refresh_socket)
+            route_web_socket = getattr(context, 'route_web_socket', None)
+            if route_web_socket is not None:
+                await route_web_socket('**/*', im_ui.deny_refresh_socket)
 
         if auth_only:
             # Only the creator home page exposes the logged-in identity, and a

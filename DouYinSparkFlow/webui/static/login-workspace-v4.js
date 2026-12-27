@@ -20,6 +20,7 @@
   let qrTimer = null;
   let qrObjectUrl = '';
   let qrTicket = '';
+  let loggedIn = false;
   let refreshing = null;
   let stopped = false;
 
@@ -30,6 +31,7 @@
     const hint = page.querySelector('[data-v4-hint]');
     if (!hint) return;
     hint.textContent = !isActive() ? '先启动登录浏览器，即可扫码或手动操作'
+      : mode === 'qr' && loggedIn ? '已登录，请核对账号后手动保存'
       : mode === 'qr' ? '打开抖音 App「扫一扫」；二维码过期可刷新'
       : '直接点击画面输入框打字，也可拖动完成滑块验证';
   };
@@ -41,7 +43,9 @@
       stopQrLoop();
       clearQrImage();
       qrTicket = nextTicket;
+      loggedIn = false;
     }
+    if (active && root.dataset.workspaceLogin === 'logged_in') loggedIn = true;
     page.classList.toggle('workspace-active', active);
     page.querySelectorAll('[data-when-active]').forEach((el) => { el.hidden = !active; });
     page.querySelectorAll('[data-when-inactive]').forEach((el) => { el.hidden = active; });
@@ -51,8 +55,12 @@
       portLabel.textContent = manualPort ? `HTTPS :${manualPort}` : '与控制台同端口';
     }
     if (!active) stopQrLoop();
-    else if (mode === 'qr' && !qrAbort && !refreshing && !qrObjectUrl && qrTimer === null) scheduleQr(200);
-    if (refreshBtn) refreshBtn.disabled = !active || Boolean(refreshing);
+    else if (loggedIn) {
+      stopQrLoop();
+      clearQrImage();
+      if (qrStatus) qrStatus.textContent = '已登录，请核对账号后手动保存。';
+    } else if (mode === 'qr' && !qrAbort && !refreshing && !qrObjectUrl && qrTimer === null) scheduleQr(200);
+    if (refreshBtn) refreshBtn.disabled = !active || Boolean(refreshing) || (loggedIn && mode === 'qr');
     updateHint();
   };
 
@@ -70,6 +78,7 @@
   tabs.forEach((t) => t.addEventListener('click', () => setMode(t.dataset.loginModeTab)));
 
   function scheduleQr(delay) {
+    if (loggedIn) return;
     clearTimeout(qrTimer);
     qrTimer = setTimeout(loadQr, delay);
   }
@@ -117,6 +126,11 @@
       } else {
         const data = await res.json().catch(() => ({}));
         if (!current()) return;
+        if (res.ok && (data.logged_in === true || data.state === 'qr_logged_in' || data.state === 'logged_in')) {
+          loggedIn = true;
+          syncWorkspaceUI();
+          return;
+        }
         clearQrImage();
         if (qrStatus) {
           qrStatus.hidden = false;
@@ -156,7 +170,15 @@
         method: 'POST', body: form, credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
       });
       if (refreshing !== controller) return;
-      if (!response.ok) throw new Error('Refresh failed');
+      const data = await response.json();
+      if (refreshing !== controller) return;
+      if (!response.ok || data.ok === false) throw new Error('Refresh failed');
+      const result = data.result || data;
+      if (result.logged_in === true || result.state === 'logged_in') {
+        loggedIn = true;
+        syncWorkspaceUI();
+        return;
+      }
       if (qrStatus) { qrStatus.hidden = false; qrStatus.textContent = '正在获取新二维码…'; }
       scheduleQr(500);
     } catch {
@@ -183,8 +205,13 @@
     if (close) close.click();
   });
 
-  const observer = new MutationObserver(() => syncWorkspaceUI());
-  observer.observe(root, { attributes: true, attributeFilter: ['data-workspace-active', 'data-workspace-ticket'] });
+  const observer = new MutationObserver((changes) => {
+    if (root.dataset.workspaceLogin === 'logged_out' && changes.some(c => c.attributeName === 'data-workspace-login')) {
+      loggedIn = false;
+    }
+    syncWorkspaceUI();
+  });
+  observer.observe(root, { attributes: true, attributeFilter: ['data-workspace-active', 'data-workspace-ticket', 'data-workspace-login'] });
   const screenImg = page.querySelector('[data-interaction-image]');
   const kbInput = page.querySelector('[data-interaction-keyboard]');
   if (screenImg && kbInput) {

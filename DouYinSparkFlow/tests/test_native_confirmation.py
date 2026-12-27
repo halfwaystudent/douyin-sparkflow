@@ -101,7 +101,8 @@ class NativeConfirmation(unittest.IsolatedAsyncioTestCase):
         for kw in [dict(new='retry'), dict(ambiguous=True), dict(rows=()), dict(rows=(ROW, ROW)),
                    dict(identity=False)]:
             status, _, jobs = await self.attempt({}, **kw)
-            self.assertEqual((status, jobs), ('unconfirmed', []))
+            with self.subTest(case=kw):
+                self.assertEqual((status, jobs), ('unconfirmed', []))
 
     async def test_refusal_blocks_even_with_matching_bubble(self):
         rejected = dict(RECEIPT, ok=False, rejection={'key': 'status_code', 'value': 8610})

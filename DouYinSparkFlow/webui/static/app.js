@@ -608,6 +608,8 @@
   const publishWorkspace = () => {
     renderPendingLogin();
     root.dataset.workspaceTicket = workspace.ticket || "";
+    root.dataset.workspaceLogin = desktopState.logged_in === true ? "logged_in"
+      : desktopState.login_state === "logged_out" ? "logged_out" : "unknown";
     root.dataset.workspaceActive = workspace.state === "active" && workspace.active && canUseWorkspace() ? "1" : "0";
   };
   // Until this time, status checks leave the
@@ -875,7 +877,10 @@
       if (desktop.logged_in === true || (desktop.review_ready === true && desktop.login_state === "unknown")) {
         reviewing = true;
         browserLoginLabel = desktop.username || desktop.unique_id || "";
-      } else if (desktop.login_state === "logged_out") endReview();
+      } else if (desktop.login_state === "logged_out") {
+        endReview();
+        desktopState = desktop;
+      }
       else browserLoginLabel = "";
     }
     if (browserOpen) browserOpen.disabled = Boolean(bindingBusy || bindingNeedsReview || acquiringWorkspace || queued || handingOff);

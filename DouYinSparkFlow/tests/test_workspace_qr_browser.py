@@ -52,3 +52,19 @@ class WorkspaceQrBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.page.clock.run_for(501)
         self.assertTrue(await self.image.is_visible())
         self.assertNotEqual(first, await self.image.get_attribute('src'))
+
+    async def test_logged_in_qr_reply_stops_polling_until_ticket_changes(self):
+        await self.page.evaluate("""() => {
+          const prior = reply;
+          window.reply = url => url === '/login-desktop/qr'
+            ? jsonResponse({state:'qr_logged_in', logged_in:true, retryable:true}, {status:202})
+            : prior(url);
+        }""")
+        await self.activate(fixtures.TICKET)
+        await self.page.clock.run_for(31000)
+        self.assertEqual(1, len(await self.fixture.calls('/login-desktop/qr')))
+        self.assertIsNone(await self.image.get_attribute('src'))
+        self.assertIn('已登录', await self.page.locator('[data-qr-status]').inner_text())
+        self.assertTrue(await self.page.locator('[data-v4-refresh]').is_disabled())
+        await self.activate(fixtures.OTHER_TICKET)
+        self.assertEqual(2, len(await self.fixture.calls('/login-desktop/qr')))

@@ -56,24 +56,17 @@ class LoginProfileWorkspaceBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.runtime.stop()
         self.assertEqual([], self.errors)
 
-    async def test_ticket_promotion_and_explicit_rescan_clear_stale_logged_in_state(self):
+    async def test_ticket_promotion_keeps_logged_in_profile_without_auto_qr_refresh(self):
         await self.page.add_script_tag(path=str(SCRIPT))
         await self.page.locator(".login-desktop-open").click()
         await self.page.wait_for_function("document.getElementById('login-desktop-controls').dataset.workspaceTicket === 'ticket-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'")
-        await self.page.wait_for_function("document.querySelector('[data-refresh-login-qr] span').textContent === '重新扫码'")
         await self.page.clock.run_for(150)
         self.assertEqual(0, await self.page.evaluate("qrCalls"))
-        self.assertFalse(await self.page.locator('[data-refresh-login-qr]').is_disabled())
-
-        await self.page.locator("[data-refresh-login-qr]").click()
-        await self.page.wait_for_function("qrCalls === 1")
-        self.assertNotIn("当前浏览器已登录", await self.page.locator("#login-desktop-status-text").inner_text())
 
         await self.page.evaluate("workspace={state:'active',active:true,ticket:'ticket-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',remaining_seconds:180}")
         await self.page.clock.run_for(20001)
-        await self.page.wait_for_function("qrCalls >= 2")
         self.assertEqual(TICKET_B, await self.page.locator("#login-desktop-controls").get_attribute("data-workspace-ticket"))
-        self.assertNotIn("沿用账号浏览器环境", await self.page.locator("#login-desktop-status-text").inner_text())
+        self.assertEqual(0, await self.page.evaluate("qrCalls"))
 
 
 if __name__ == "__main__":

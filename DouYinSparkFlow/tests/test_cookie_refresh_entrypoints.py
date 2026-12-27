@@ -54,6 +54,7 @@ class _Context:
         self.add_cookies = AsyncMock()
         self.close = AsyncMock()
         self.route = AsyncMock()
+        self.route_web_socket = AsyncMock()
         self.cookies = AsyncMock(return_value=[COOKIE])
 
     def set_default_navigation_timeout(self, value):
@@ -123,6 +124,11 @@ def _fast_stage_runner():
 
 
 class RefreshCookieEntrypointTests(unittest.TestCase):
+    def setUp(self):
+        platform = patch.object(account_identity, "fetch_trusted_identity", return_value={"uid": ACCOUNT["platform_uid"]})
+        platform.start()
+        self.addCleanup(platform.stop)
+
     def test_friend_prepare_timeout_or_close_failure_retains_lock(self):
         async def run(stage):
             gate = asyncio.Event()
@@ -253,6 +259,7 @@ class RefreshCookieEntrypointTests(unittest.TestCase):
                     patch.object(groups, "release_browser_account_lock", release),
                     patch.object(groups, "retain_browser_account_lock_for_cleanup", retain),
                     patch.object(groups, "_wait_for_chat_or_login", new=AsyncMock()),
+                    patch.object(groups.im_ui, "wait_for_saas_ui", return_value=False),
                     patch.object(groups, "_activate_group_tab", new=AsyncMock(return_value="")),
                     patch.object(groups, "collect_group_rows", new=AsyncMock(return_value=[{"name": "group", "conversationId": "1"}])),
                     patch.object(profile_cookies, "prepare_profile_cookies", publish if kind == "prepare" else AsyncMock(return_value=session)),

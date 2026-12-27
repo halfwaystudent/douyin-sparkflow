@@ -1968,13 +1968,12 @@ async def _read_login_qr(wait, interaction_key):
             headers={"Cache-Control": "no-store, max-age=0"},
         )
     if outcome == "logged_in":
-        # 202 keeps this retryable end to end: the WebUI proxy forwards JSON for
-        # this status instead of wrapping it as an image.
+        # A read-only probe never resets a signed-in browser.
         return _qr_error(
             202,
             "qr_logged_in",
-            "检测到浏览器里还保留着登录状态，已重置，正在生成新的二维码",
-            retry_after=1,
+            "已登录，请核对账号后手动保存。",
+            retryable=False,
             logged_in=True,
         )
     if recovery and recovery.get("exhausted"):

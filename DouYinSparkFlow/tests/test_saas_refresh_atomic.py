@@ -59,7 +59,7 @@ class AtomicRefreshTests(unittest.IsolatedAsyncioTestCase):
                 class Row:
                     def locator(self,selector):return RecycledTitle()
                     def __getattr__(self,key):return getattr(real,key)
-                self.assertEqual(await friends._read_saas_friend_row(Row()),('好友甲',1))
+                self.assertEqual(await friends._read_saas_friend_row(Row()),('好友甲',1,None))
             finally:await browser.close()
 
 if __name__=='__main__':unittest.main()

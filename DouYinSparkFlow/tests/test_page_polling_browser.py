@@ -39,7 +39,7 @@ class PagePollingBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_lease_change_clears_sensitive_input_and_aborts_old_frame(self):
         await self.page.set_content('''<div id="login-desktop-controls" data-workspace-active="1" data-workspace-ticket="ticket-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-csrf-token="fixture"></div>
           <details open data-login-interaction><p data-interaction-status></p><img hidden data-interaction-image>
-          <input type="password" data-interaction-text><button data-interaction-send>输入</button><button data-interaction-expand>展开</button></details>''')
+          <input type="password" data-interaction-keyboard><button data-interaction-send>输入</button><button data-interaction-expand>展开</button></details>''')
         await self.page.evaluate("""() => {
           window.aborted = 0;
           window.fetch = (url, options) => new Promise((resolve, reject) => {

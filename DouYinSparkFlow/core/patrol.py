@@ -585,6 +585,10 @@ async def _inspect_account(user, profile_config):
             except PatrolLoginFailure:
                 raise
             except Exception as exc:  # noqa: BLE001 - try the next route
+                # A failed close leaves this profile occupied. Let the owner
+                # retain the lock before any retry can reopen the same profile.
+                if user.get("_patrol_uid_cleanup_blocked"):
+                    raise
                 category = getattr(exc, "category", None) or classify_refresh_error(exc)
                 if category in {CATEGORY_BROWSER_CLEANUP_BLOCKED, "browser_dialog_blocked"}:
                     raise

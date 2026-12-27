@@ -1,4 +1,5 @@
 """Offline integration tests for the unified scheduler's closing boundary."""
+from contextlib import ExitStack
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -19,11 +20,13 @@ class WindowTests(unittest.IsolatedAsyncioTestCase):
         fixture = fixtures.SharedConsoleTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        self.enterContext(patch.dict(os.environ, {'SPARKFLOW_UNIFIED_SCHEDULE': '1'}))
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(os.environ, {'SPARKFLOW_UNIFIED_SCHEDULE': '1'}))
         os.environ.pop('SPARKFLOW_UNIFIED_ACTIVE_SINCE', None)
-        self.enterContext(patch.object(u.notifications, 'notify_run_finished'))
-        self.enterContext(patch.object(u.notifications, 'notify_account_window_closed'))
-        self.clock = self.enterContext(patch.object(u, 'clock', return_value=START))
+        stack.enter_context(patch.object(u.notifications, 'notify_run_finished'))
+        stack.enter_context(patch.object(u.notifications, 'notify_account_window_closed'))
+        self.clock = stack.enter_context(patch.object(u, 'clock', return_value=START))
         self.account = dict(fixture.accounts[0], targets=['demo'], login_generation='test',
                             cookies=[dict(name='sessionid', value='dummy')],
                             target_refs={'demo': 'sec:demo'},

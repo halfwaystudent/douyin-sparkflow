@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 from pathlib import Path
 import tempfile
 
@@ -235,82 +235,36 @@ class AccountRecordRefRoutingTests(unittest.TestCase):
         self.assertEqual(409, ambiguous.status_code)
         self.assertNotIn("添加新账号", ambiguous.text)
 
-    def test_cookie_relogin_requires_generation_for_an_explicit_ref(self):
+    def _assert_retired_import_cannot_rebind_second_ref(self, **fields):
         client = self.fixture.login("owner", "Owner-secret-2026!")
-        token = self.fixture.token(client)
-        identity = {
-            "unique_id": "111",
-            "display_id": "second_handle",
-            "username": "second owned record",
-            "trusted": {"uid": "111"},
-        }
+        before = self.stored()
+        owners = users.get_web_users()
         with (
-            patch.object(app_module, "verify_login_result", new=AsyncMock(return_value=(True, "", identity, ""))) as verify,
-            patch.object(app_module, "save_exported_login_result", return_value=(self.stored()["a3"], "updated")),
-            patch.object(app_module, "commit_login_binding", side_effect=lambda save_login, **_kwargs: save_login()),
+            patch.object(app_module, "verify_login_result") as verify,
+            patch.object(app_module, "save_exported_login_result") as save,
+            patch.object(app_module, "commit_login_binding") as commit,
         ):
-            response = client.post(
-                "/accounts/cookies",
-                data={
-                    "csrf_token": token,
-                    "cookie_input": "sessionid=synthetic; sid_guard=synthetic",
-                    "relogin_unique_id": "111",
-                    "relogin_account_ref": "a3",
-                },
-            )
-        self.assertEqual(409, response.status_code, response.text)
-        verify.assert_not_awaited()
-
-    def test_cookie_relogin_uses_exact_second_ref_and_rejects_stale_generation(self):
-        client = self.fixture.login("owner", "Owner-secret-2026!")
-        token = self.fixture.token(client)
-        cookie = "sessionid=synthetic; sid_guard=synthetic"
-        stale = client.post(
-            "/accounts/cookies",
-            data={
-                "csrf_token": token,
-                "cookie_input": cookie,
+            response = client.post("/accounts/cookies", data={
+                "csrf_token": self.fixture.token(client),
+                "cookie_input": "sessionid=synthetic; sid_guard=synthetic",
                 "relogin_unique_id": "111",
                 "relogin_account_ref": "a3",
-                "login_generation": "stale",
-            },
-        )
-        self.assertEqual(409, stale.status_code, stale.text)
+                **fields,
+            })
+        self.assertEqual(404, response.status_code)
+        verify.assert_not_called()
+        save.assert_not_called()
+        commit.assert_not_called()
+        self.assertEqual(before, self.stored())
+        self.assertEqual(owners, users.get_web_users())
 
-        captured = {}
-        identity = {
-            "unique_id": "111",
-            "display_id": "second_handle",
-            "username": "second owned record",
-            "trusted": {"uid": "111"},
-        }
+    def test_retired_cookie_relogin_rejects_explicit_ref_without_generation(self):
+        self._assert_retired_import_cannot_rebind_second_ref()
 
-        def saved(_result, **kwargs):
-            captured.update(kwargs)
-            return self.stored()["a3"], "updated"
-
-        def commit(save_login, **_kwargs):
-            return save_login()
-
-        with (
-            patch.object(app_module, "verify_login_result", new=AsyncMock(return_value=(True, "", identity, ""))),
-            patch.object(app_module, "legacy_identity_check", return_value={"account_ref": "a3", "uid": "111"}),
-            patch.object(app_module, "save_exported_login_result", side_effect=saved),
-            patch.object(app_module, "commit_login_binding", side_effect=commit),
-        ):
-            response = client.post(
-                "/accounts/cookies",
-                data={
-                    "csrf_token": token,
-                    "cookie_input": cookie,
-                    "relogin_unique_id": "111",
-                    "relogin_account_ref": "a3",
-                    "login_generation": "gen-a3",
-                },
-            )
-        self.assertEqual(200, response.status_code, response.text)
-        self.assertEqual("a3", captured["relogin_account_ref"])
-        self.assertEqual("a3", response.json()["account"]["account_ref"])
+    def test_retired_cookie_relogin_cannot_rebind_second_ref_with_any_generation(self):
+        for generation in ("stale", "gen-a3"):
+            with self.subTest(generation=generation):
+                self._assert_retired_import_cannot_rebind_second_ref(login_generation=generation)
 
     def test_workspace_open_requires_generation_for_an_explicit_ref(self):
         directory = tempfile.TemporaryDirectory()

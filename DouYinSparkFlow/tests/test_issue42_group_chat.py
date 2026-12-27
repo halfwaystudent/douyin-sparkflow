@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
-from core import friend_identity, protocol_dispatch, streak_state, tasks
+from core import identity, friend_identity, protocol_dispatch, streak_state, tasks
 from utils import config
 from webui import app as web_app
 
@@ -70,13 +70,26 @@ class GroupChatTargetTests(unittest.TestCase):
             await row.click()
             return True, ''
         gate = patch.object(tasks.friend_chat_guard, 'select_friend', side_effect=select_verified_friend)
-        gate.start()
-        self.addCleanup(gate.stop)
+        # These rows and tabs model the legacy list. Keep the offline browser
+        # and platform responses separate from the real group/ledger guards.
+        for stub in (
+            gate,
+            patch.object(tasks.im_ui, "is_saas_ui", return_value=False),
+            patch.object(tasks, "_sender_chat_variant_is_saas", return_value=False),
+            patch.object(identity, "fetch_trusted_identity", return_value={"uid": "1001"}),
+            patch.object(tasks.identity_security, "IdentitySecurityGate", return_value=Mock(
+                install=AsyncMock(), refresh=AsyncMock(return_value={}),
+                close=AsyncMock(), snapshot=Mock(return_value={}),
+            )),
+            patch.object(tasks.action_report_gate, "timeout_seconds", return_value=0),
+            patch.object(tasks.asyncio, "sleep", new=AsyncMock()),
+        ):
+            stub.start()
+            self.addCleanup(stub.stop)
 
     def _run_group_send_until_press(
         self,
         press_side_effect,
-        update_side_effect=None,
         update_handler=None,
         readback_handler=None,
         bound_id=None,
@@ -90,10 +103,11 @@ class GroupChatTargetTests(unittest.TestCase):
             "cookies": [],
             "targets": ["群聊：目标群"],
         }
+        identity.bind_identity(user, {"uid": "1001"}, identity.BINDING_NEW)
         if bound_id:
             user["group_target_bindings"] = {"群聊：目标群": bound_id}
         self.verify = AsyncMock(side_effect=verify_side_effect or (lambda *_a, **_k: (True, "")))
-        page = Mock(goto=AsyncMock(), close=AsyncMock())
+        page = Mock(goto=AsyncMock(), close=AsyncMock(), evaluate=AsyncMock(return_value={}))
         context = Mock(
             new_page=AsyncMock(return_value=page),
             add_cookies=AsyncMock(),
@@ -121,8 +135,6 @@ class GroupChatTargetTests(unittest.TestCase):
             yield "群聊：目标群"
 
         def persist(mutate, **_kwargs):
-            if update_side_effect:
-                raise update_side_effect
             if update_handler:
                 return update_handler(mutate, user, **_kwargs)
             return mutate([user])[0]
@@ -142,7 +154,7 @@ class GroupChatTargetTests(unittest.TestCase):
             patch.object(tasks, "snapshot_last_own_message", new=AsyncMock(return_value=None)),
             patch.object(tasks, "_mark_browser_target_in_flight", return_value=True),
             patch.object(tasks, "save_debug_artifacts", new=AsyncMock()),
-            patch.object(tasks, "start_im_send_observer", new=AsyncMock()),
+            patch.object(tasks, "start_im_send_observer", return_value=AsyncMock(return_value={})),
             patch.object(tasks, "_detect_send_failure_indicator", new=AsyncMock(return_value=None)),
             patch.object(tasks, "detect_message_already_sent", new=AsyncMock(return_value=(False, "not sent"))),
             patch.object(tasks, "_page_has_login_required_prompt", new=AsyncMock(return_value=(False, ""))),
@@ -237,7 +249,7 @@ class GroupChatTargetTests(unittest.TestCase):
                 verify_side_effect=verify,
             )
 
-        self.assertEqual(["verify", "barrier", "verify", "enter"], order)
+        self.assertEqual(["verify", "barrier", "verify", "verify", "enter"], order)
         self.assertEqual(1, chat_input.press.await_count)
 
     def test_unbound_group_send_path_does_not_require_identity_verifier(self):
@@ -247,9 +259,13 @@ class GroupChatTargetTests(unittest.TestCase):
         self.assertEqual(1, chat_input.press.await_count)
 
     def test_storage_failure_prevents_enter_dispatch(self):
-        _user, chat_input = self._run_group_send_until_press(
-            None, OSError("ledger unavailable")
-        )
+        def fail_barrier(mutate, user, **kwargs):
+            result = mutate([copy.deepcopy(user)])[0]
+            if isinstance(result, dict) and result.get("status") == streak_state.STATE_SENT_UNVERIFIED:
+                raise OSError("ledger unavailable")
+            return mutate([user])[0]
+
+        _user, chat_input = self._run_group_send_until_press(None, update_handler=fail_barrier)
 
         chat_input.press.assert_not_awaited()
 
@@ -285,6 +301,7 @@ class GroupChatTargetTests(unittest.TestCase):
             with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as temp_dir:
                 path = Path(temp_dir) / "usersData.json"
                 wrote_initial = False
+                replaced = []
 
                 def persist_then_replace(mutate, user, **kwargs):
                     nonlocal wrote_initial
@@ -295,9 +312,9 @@ class GroupChatTargetTests(unittest.TestCase):
                         )
                         wrote_initial = True
                     result = config.update_user_data(mutate, **kwargs)
-                    self.assertEqual(
-                        streak_state.STATE_SENT_UNVERIFIED, result.get("status")
-                    )
+                    if not isinstance(result, dict) or result.get("status") != streak_state.STATE_SENT_UNVERIFIED:
+                        return result
+                    replaced.append(True)
                     path.write_text(
                         json.dumps(replacement, ensure_ascii=False), encoding="utf-8"
                     )
@@ -305,6 +322,7 @@ class GroupChatTargetTests(unittest.TestCase):
 
                 with (
                     patch.object(config, "users_data_path", return_value=path),
+                    patch.object(config, "get_environment", return_value=config.Environment.LOCAL),
                     patch.object(config, "userData", None),
                 ):
                     _user, chat_input = self._run_group_send_until_press(
@@ -313,6 +331,7 @@ class GroupChatTargetTests(unittest.TestCase):
                         readback_handler=config.get_userData,
                     )
 
+                self.assertEqual([True], replaced)
                 chat_input.press.assert_not_awaited()
 
     def test_unknown_barrier_has_zero_send_count_in_all_retry_planners(self):
@@ -837,14 +856,17 @@ class GroupChatTargetTests(unittest.TestCase):
         )
 
     def test_group_scan_failure_uses_group_ledger_without_friend_not_found_rewrite(self):
-        page = Mock(goto=AsyncMock(), close=AsyncMock())
+        page = Mock(goto=AsyncMock(), close=AsyncMock(), evaluate=AsyncMock(return_value={}))
         context = Mock(
             new_page=AsyncMock(return_value=page),
             add_cookies=AsyncMock(),
             cookies=AsyncMock(return_value=[COOKIE]),
             close=AsyncMock(),
         )
-        browser = Mock(new_context=AsyncMock(return_value=context))
+        browser = Mock(new_context=AsyncMock(return_value=context), close=AsyncMock())
+        runtime = Mock(stop=AsyncMock())
+        user = {"username": "demo", "unique_id": "1001", "targets": ["好友", "群聊：目标群"], "cookies": []}
+        identity.bind_identity(user, {"uid": "1001"}, identity.BINDING_NEW)
         collector = Mock(aclose=AsyncMock(return_value=True), pending_tasks=Mock(return_value=()))
         collector.attach.return_value = collector
 
@@ -862,6 +884,9 @@ class GroupChatTargetTests(unittest.TestCase):
 
         failures = Mock()
         with (
+            patch.object(tasks, "get_browser", return_value=(runtime, browser)),
+            patch.object(tasks, "get_userData", return_value=[user]),
+            patch.object(tasks, "update_user_data", side_effect=lambda mutate, **kw: mutate([user])[0]),
             patch.object(tasks, "_sleep_with_log", new=AsyncMock()),
             patch.object(tasks, "retry_operation", new=AsyncMock()),
             patch.object(tasks, "ensure_not_login_required", new=AsyncMock()),
@@ -873,7 +898,7 @@ class GroupChatTargetTests(unittest.TestCase):
             asyncio.run(
                 tasks._do_user_task_locked(
                     browser,
-                    {"username": "demo", "unique_id": "1001", "targets": ["好友", "群聊：目标群"], "cookies": []},
+                    user,
                     {
                         "shuffleTargets": False,
                         "accountStartDelaySecondsMin": 0,

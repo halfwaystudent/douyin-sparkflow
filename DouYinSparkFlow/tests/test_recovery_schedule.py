@@ -43,8 +43,7 @@ class RecoveryScheduleTests(unittest.TestCase):
         self.assertEqual(1, len(end_reconcile))
         self.assertTrue(end_reconcile[0].startswith("0 17 * * * "))
         self.assertNotIn("SPARKFLOW_FALLBACK_PHASE=1", crontab)
-        self.assertEqual(1, len(patrol))
-        self.assertTrue(patrol[0].startswith("30 9 * * * "))
+        self.assertEqual([], patrol)
         self.assertIn("5 2 * * * /opt/unrelated-backup.sh", crontab)
 
     def test_recovery_lines_are_classified_and_aligned_with_the_configured_window(self):
@@ -59,7 +58,8 @@ class RecoveryScheduleTests(unittest.TestCase):
         self.assertEqual(["reconcile", "recovery"], alignment["kinds"])
         self.assertTrue(alignment["aligned"], alignment["detail"])
         self.assertEqual("10:00-17:00/20m", alignment["configLabel"])
-        self.assertEqual("09:30", alignment["patrolExpected"])
+        self.assertEqual("", alignment["patrolExpected"])
+        self.assertTrue(alignment["patrolAligned"])
 
     def test_day_end_window_uses_only_the_2350_close_reconciliation(self):
         day_end = {
@@ -83,7 +83,7 @@ class RecoveryScheduleTests(unittest.TestCase):
         self.assertIn("SPARKFLOW_RECOVERY_CLOSE=1", reconcile[0])
         self.assertNotIn("0 24 * * *", crontab)
 
-    def test_recovery_patrol_stays_at_0930_for_a_custom_business_window(self):
+    def test_custom_window_removes_obsolete_standalone_patrol(self):
         custom = {
             "automaticRecovery": {"enabled": True},
             "dailySendWindow": {
@@ -97,11 +97,10 @@ class RecoveryScheduleTests(unittest.TestCase):
             patch.object(ops, "running_in_container", return_value=True),
             patch.object(ops, "get_config", return_value=custom),
         ):
-            crontab = ops.replace_douyin_cron_schedule("", "12:00-19:00/20m")
+            crontab = ops.replace_douyin_cron_schedule("30 9 * * * SPARKFLOW_TASK_MODE=patrol python main.py\n", "12:00-19:00/20m")
 
         patrol = [line for line in crontab.splitlines() if ops.is_patrol_schedule_line(line)]
-        self.assertEqual(1, len(patrol))
-        self.assertTrue(patrol[0].startswith("30 9 * * * "))
+        self.assertEqual([], patrol)
 
 
     def test_disabled_recovery_window_does_not_recreate_legacy_sends_or_display_recovery_as_fixed(self):
