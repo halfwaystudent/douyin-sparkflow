@@ -66,7 +66,7 @@ webui/
     ├── dashboard.html  # 今日：进度、需处理目标、账号进度
     ├── send_console.html  # 发送明细：按账号查看目标结果
     ├── accounts.html   # 账号与目标好友
-    ├── login_workspace.html  # 全屏手动登录抖音账号
+    ├── login_workspace.html  # 扫码及手动登录抖音账号
     ├── manual_login.html     # 全屏登录返回和保存页面
     ├── settings.html   # 设置（消息、发送窗口、运维、系统、Web 用户）
     └── logs.html       # 运行日志
@@ -132,7 +132,7 @@ python main.py
 **登录桌面服务**：
 ```bash
 python login_desktop_server.py
-# 启动登录桌面 API（用于全屏手动登录）
+# 启动登录桌面 API（用于扫码和手动登录）
 ```
 
 ### Docker 容器运行
@@ -294,9 +294,9 @@ Web UI 提供以下 RESTful API 接口：
 ### 1. 登录流程
 
 ```
-全屏手动登录 → 在抖音页面完成登录和验证
-             → 自动返回控制台，核对账号并手动保存
-             → 保存成功后进入账号列表
+启动登录浏览器 → 扫码登录，或在完整画面、全屏手动窗口中操作
+               → 在控制台核对账号并手动保存
+               → 进入账号列表或继续初次设置
 ```
 
 ### 2. 好友列表刷新
