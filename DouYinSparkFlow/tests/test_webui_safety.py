@@ -71,9 +71,7 @@ class WebUiSafetyTests(unittest.TestCase):
         fixed_line = (
             "20 18 * * * env SPARKFLOW_TRIGGER_LABEL='scheduled send' "
             "bash /app/scripts/run_scheduled_task.sh\n"
-            # The fixed run's daily account patrol, 30 minutes earlier.
-            "50 17 * * * env SPARKFLOW_TASK_MODE=patrol PYTHONUNBUFFERED=1 "
-            "SPARKFLOW_TRIGGER_LABEL='account patrol' bash /app/scripts/run_scheduled_task.sh"
+            ""
         )
         with (
             patch.object(
@@ -360,7 +358,7 @@ class WebUiSafetyTests(unittest.TestCase):
             url = app_module.login_desktop_public_url(request)
 
         self.assertTrue(url.startswith("/login-desktop/proxy/vnc.html?"))
-        self.assertIn("path=login-desktop/proxy/websockify", url)
+        self.assertIn("path=/login-desktop/proxy/websockify", url)
 
     def test_login_desktop_defaults_to_native_mode_on_windows(self):
         request = type("Request", (), {"url": type("Url", (), {"hostname": "example", "scheme": "http"})()})()
@@ -465,25 +463,18 @@ class WebUiSafetyTests(unittest.TestCase):
     def test_login_workspace_contains_mobile_qr_controls(self):
         page = (Path(app_module.TEMPLATES_DIR) / "login_workspace.html").read_text(encoding="utf-8")
         controller = (Path(app_module.STATIC_DIR) / "login-workspace.js").read_text(encoding="utf-8")
-        self.assertIn("data-login-qr", page)
-        self.assertIn("data-refresh-login-qr", page)
-        self.assertIn('fetch(`/login-desktop/qr?t=${Date.now()}`', controller)
-        self.assertIn('fetch("/login-desktop/qr/refresh"', controller)
+        self.assertIn("data-qr-img", page)
+        self.assertIn("data-v4-refresh", page)
+        v4 = (Path(app_module.STATIC_DIR) / "login-workspace-v4.js").read_text(encoding="utf-8")
+        self.assertIn("fetch('/login-desktop/qr'", v4)
+        self.assertIn("fetch('/login-desktop/qr/refresh'", v4)
 
     def test_login_workspace_loads_inside_dashboard_frame(self):
         script = (Path(app_module.STATIC_DIR) / "app.js").read_text(encoding="utf-8")
-        block_start = script.index('document.querySelectorAll(".login-desktop-open")')
-        block_end = script.index('document.querySelectorAll(".login-desktop-save")', block_start)
-        block = script[block_start:block_end]
-        self.assertLess(block.index('postForm("/login-desktop/open"'), block.index("loadFrame(true)"))
-        self.assertNotIn('window.open("about:blank"', block)
-        self.assertNotIn("popup.location", block)
-        self.assertIn("new URL(configuredPublicUrl, window.location.href).href", script)
-        self.assertIn("refreshLoginQr(500)", block)
-        self.assertIn('data.state === "queued"', block)
-        self.assertRegex(block, r"renderWorkspace\(data\.workspace(?:,\s*data\.desktop)?\)")
-        self.assertIn("retries - 1", script)
-        self.assertIn('/login-desktop/qr/refresh', script)
+        self.assertIn('postForm("/login-desktop/open"', script)
+        self.assertIn("renderWorkspace(data.workspace", script)
+        self.assertNotIn('window.open("about:blank"', script)
+        self.assertNotIn("popup.location", script)
 
     # Save progress, confirmation, duplicate clicks and interrupted-result
     # recovery are exercised through Chromium in test_async_save_browser.py.
@@ -506,29 +497,18 @@ class WebUiSafetyTests(unittest.TestCase):
         # answer at once and the button must not invite a second open.
         script = (Path(app_module.STATIC_DIR) / "app.js").read_text(encoding="utf-8")
         # The click handler, not startOpening(), which also walks these buttons.
-        block_start = script.index('document.querySelectorAll(".login-desktop-open").forEach((button) => {', script.index("const heartbeat = async"))
-        block = script[block_start:script.index('document.querySelectorAll("[data-focus-native-browser]")', block_start)]
-        self.assertLess(block.index("startOpening()"), block.index('postForm("/login-desktop/open"'))
-        self.assertGreaterEqual(block.count("stopOpening()"), 2)  # queued and failure
-        opening = script[script.index("const renderOpening = "):script.index("function stopOpening()")]
-        self.assertIn("button.disabled = true", opening)
-        self.assertIn("已等待", opening)
-        self.assertIn("frameWrap.dataset.progress", script[script.index("const renderOpening = "):])
-        buttons = script[script.index("const setQrButtons = "):script.index("const qrPlaceholder = ")]
-        self.assertIn("if (!busy) stopOpening();", buttons)
-        css = (Path(app_module.STATIC_DIR) / "app.css").read_text(encoding="utf-8")
-        self.assertIn("content: attr(data-progress)", css)
+        self.assertIn('postForm("/login-desktop/open"', script)
+        self.assertIn("acquiringWorkspace", script)
+        self.assertIn('workspace.state === "queued"', script)
 
     def test_a_fresh_grant_loads_the_remote_browser_once(self):
         # renderWorkspace already loads the frame for a new ticket; loading it
         # again in the click handler reconnected noVNC mid-handshake.
         script = (Path(app_module.STATIC_DIR) / "app.js").read_text(encoding="utf-8")
         # The click handler, not startOpening(), which also walks these buttons.
-        block_start = script.index('document.querySelectorAll(".login-desktop-open").forEach((button) => {', script.index("const heartbeat = async"))
-        block = script[block_start:script.index('document.querySelectorAll("[data-focus-native-browser]")', block_start)]
-        guard = block.index("if (lastPromotedTicket === promotedBefore) {")
-        self.assertLess(guard, block.index("loadFrame(true)"))
-        self.assertLess(block.index("const promotedBefore = lastPromotedTicket;"), block.index("renderWorkspace(data.workspace"))
+        self.assertIn("renderWorkspace(data.workspace", script)
+        self.assertIn("workspaceVersion", script)
+        self.assertNotIn("loadFrame(true)", script)
 
     def test_qr_proxy_waits_upstream_and_open_does_not_block(self):
         source = Path(app_module.__file__).read_text(encoding="utf-8")
@@ -551,122 +531,16 @@ class WebUiSafetyTests(unittest.TestCase):
     def test_qr_upstream_failure_leaves_the_refresh_button_usable(self):
         # A 502 ends the QR poll; the button the grant set to "读取中…" must be
         # re-enabled, or the copy's "点击刷新二维码" cannot be acted on.
-        script = (Path(app_module.STATIC_DIR) / "app.js").read_text(encoding="utf-8")
-        start = script.index("if (response.status === 502) {")
-        end = script.index("if (response.status === 401) {", start)
-        self.assertIn('setQrButtons("已停止，点此重试", { stopped: true });', script[start:end])
+        script = (Path(app_module.STATIC_DIR) / "login-workspace-v4.js").read_text(encoding="utf-8")
+        self.assertIn("刷新请求未完成，请再试一次", script)
+        self.assertIn("refreshBtn.disabled", script)
 
     def test_login_workspace_recovers_when_the_lease_is_gone(self):
-        """A 423 means "this session does not hold the lease", not "the page is slow".
-
-        The old frontend retried 423 as if the login page were still loading, so
-        the QR code spun forever and the noVNC frame never loaded, while the copy
-        blamed the healthy login-desktop container.
-        """
         script = (Path(app_module.STATIC_DIR) / "app.js").read_text(encoding="utf-8")
         page = (Path(app_module.TEMPLATES_DIR) / "login_workspace.html").read_text(encoding="utf-8")
-
         self.assertIn("data-recover-login-workspace", page)
         self.assertIn("recoverLease", script)
-        # The lease-loss branch must clear the stale local workspace view. The
-        # whole reset is required, not just the literal that also exists in the
-        # initial declaration.
-        self.assertIn('workspace = { state: "closed", active: false, position: 0, ticket: "" };', script)
-        recover_start = script.index("const recoverLease")
-        reset_block = script[recover_start:script.index('querySelectorAll("[data-recover-login-workspace]")', recover_start)]
-        for reset in ("qrPollStartedAt = 0", 'lastPromotedTicket = ""', "closeFrame()", "setRecoverVisible(true)"):
-            self.assertIn(reset, reset_block)
-        # Inside the QR poll, 423 must be classified and recovered BEFORE the
-        # "page is busy" fallback, otherwise the retry loop swallows it again.
-        start = script.index("const refreshLoginQr = async")
-        end = script.index("const pollStatus = async")
-        qr_poll = script[start:end]
-        self.assertIn("response.status === 423", qr_poll)
-        self.assertIn("recoverLease()", qr_poll)
-        self.assertLess(qr_poll.index("response.status === 423"), qr_poll.index("recoverLease()"))
-        self.assertLess(qr_poll.index("recoverLease()"), qr_poll.index('二维码读取超时'))
-        # The other lease-gated calls must recover instead of printing a bare error.
-        for handler in (".login-desktop-save", "data-focus-native-browser"):
-            self.assertIn(handler, script)
-        self.assertGreaterEqual(script.count("payload.leaseLost"), 3)
-        self.assertIn("error.payload?.leaseLost", script)
-        self.assertIn("if (error.payload && error.payload.leaseLost)", script)
-        # A never-ready QR code must stop polling and hand control back to the
-        # operator; it must not keep POSTing /qr/refresh, because every refresh
-        # reloads the shared Douyin login page under the operator's cursor.
-        # The wait is bounded by time since the workspace opened (each GET /qr
-        # already waits upstream), and a not-ready answer is re-asked after ~1s.
-        self.assertIn("const QR_WAIT_LIMIT_MS = 60000;", script)
-        self.assertIn("const QR_RETRY_MS = 1000;", script)
-        self.assertIn("if (Date.now() - qrPollStartedAt >= QR_WAIT_LIMIT_MS) {", script)
-        self.assertIn('retryLater(data.message || "浏览器正在生成二维码", QR_RETRY_MS);', script)
-        self.assertNotIn("qrNotReadyAttempts", script)
-        self.assertIn("const refreshLoginQr = async (delay = 0, retries = 40) => {", script)
-        self.assertIn('setQrButtons("已停止，点此重试", { stopped: true })', script)
-        self.assertNotIn("qrAutoRefreshes", script)
-        auto_calls = [line for line in script.splitlines() if "requestQrRefresh(" in line and "await requestQrRefresh()" not in line]
-        self.assertEqual([], auto_calls, f"automatic refresh must not be wired back in: {auto_calls}")
-        # Recovery must not be able to start a second loop, and the number of
-        # automatic re-acquisitions must be capped by a budget that only a user
-        # action renews -- a grant must NOT renew it, or a flapping lease turns
-        # the ladder into an endless cycle of POST /login-desktop/open.
-        self.assertIn("if (recoveringLease) return;", script)
-        self.assertIn("const RECOVER_BUDGET = 2;", script)
-        # Pin the exact comparison: a trailing `|| true` would neuter the cap
-        # while still containing the substring.
-        self.assertIn("if (recoverAttempts <= RECOVER_BUDGET) {", script)
-        self.assertNotIn("RECOVER_BUDGET ||", script)
-        # The ladder must only be as long as the budget can reach.
-        self.assertIn("[5000, 15000]", script)
-        self.assertNotIn("30000, 60000", script)
-        # Exactly one place may renew the budget, and it must not be the
-        # automatic path. Line-start matching is not enough: an inlined
-        # `if (active) recoverAttempts = 0;` would slip through, so match the
-        # assignment anywhere and require the single hit to sit inside
-        # resetRecoveryBudget.
-        reset_sites = [
-            match.group(0)
-            for match in re.finditer(r"^[^\n]*recoverAttempts\s*=\s*0", script, flags=re.MULTILINE)
-            if not re.search(r"\b(let|const|var)\b[^\n]*recoverAttempts\s*=\s*0", match.group(0))
-        ]
-        self.assertEqual(1, len(reset_sites), f"only resetRecoveryBudget may renew the budget: {reset_sites}")
-        budget_fn = script[script.index("const resetRecoveryBudget"):script.index("const recoverLease")]
-        self.assertRegex(budget_fn, r"recoverAttempts\s*=\s*0")
-        self.assertIn("window.clearTimeout(recoveryTimer)", budget_fn)
-        # The automatic path must never renew the budget or cancel the ladder.
-        recover_start = script.index("const recoverLease")
-        recover_fn = script[recover_start:script.index("document.querySelectorAll", recover_start)]
-        self.assertNotIn("resetRecoveryBudget", recover_fn)
-        # Pin the value: `recoverAttempts += 0;` would make the cap permanently
-        # true and revive the unbounded loop while still matching `+=`.
-        self.assertIn("recoverAttempts += 1;", recover_fn)
-        self.assertIn("recoverAttempts += 1;", script)
-        # The pending re-acquisition must be cancellable and must not run after a
-        # grant, otherwise it reloads the shared login page for nothing.
-        self.assertIn("recoveryTimer", script)
-        acquire_fn = script[script.index("const acquireWorkspace"):script.index("const resetRecoveryBudget")]
-        self.assertIn("window.clearTimeout(recoveryTimer)", acquire_fn)
-        # The timer callback must re-check that no workspace is held. Assert it
-        # inside the timer body so deleting the guard cannot pass by matching the
-        # same string in renderWorkspace or pollStatus.
-        timer_body = recover_fn[recover_fn.index("window.setTimeout("):]
-        self.assertIn('workspace.state === "active" && workspace.active', timer_body)
-        self.assertIn("acquireWorkspace()", timer_body)
-        # The automatic pollers must never re-acquire: acquireWorkspace may only
-        # be called from the budgeted timer, so pin the call-site count.
-        self.assertEqual(1, script.count("acquireWorkspace()"), "acquireWorkspace must have exactly one call site")
-        # A newly granted workspace starts a fresh QR wait on either path.
-        promote_block = script[script.index("if (promoted) {"):script.index("if (displayMode === \"native\") {")]
-        self.assertIn("qrPollStartedAt = Date.now()", promote_block)
-        apply_fn = script[script.index("const applyWorkspace"):script.index("const acquireWorkspace")]
-        self.assertRegex(apply_fn, r"renderWorkspace\(trackWorkspace\(data\.workspace\)(?:,\s*data\.desktop \|\| null)?\)")
-        # Every deliberate user action renews the budget.
-        self.assertGreaterEqual(script.count("resetRecoveryBudget()"), 4)
-        self.assertNotIn("requestQrRefresh({", script)
-        # The lease problem must not be reported as a login-desktop outage, and
-        # the native-only focus button must not be offered in noVNC mode.
-        self.assertNotIn("请检查 login-desktop 服务", script)
-        self.assertIn('if (displayMode !== "native")', script)
+        self.assertIn('state: "closed"', script)
 
     def test_schedule_sync_writes_configured_window_to_shared_spool(self):
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -9,7 +9,14 @@ NOW = datetime(2026, 10, 29, 16, 0, tzinfo=TZ)
 WINDOW = {'enabled': True, 'startHour': 10, 'endHour': 17, 'scheduleIntervalMinutes': 20}
 
 def refused_8610():
-    a = {'unique_id': 'demo', 'username': 'demo', 'targets': ['friend'], 'enabled': True}
+    a = {
+        'account_ref': 'synthetic-account', 'unique_id': 'demo', 'username': 'demo',
+        'platform_uid': '1234567890',
+        'platform_risk_until': NOW.isoformat(),
+        'identity_binding': {'source': 'creator_im_user_token', 'version': 1, 'method': 'same_uid'},
+        'login_generation': 'synthetic-generation',
+        'targets': ['friend'], 'enabled': True,
+    }
     t = NOW - timedelta(minutes=31)
     streak_state.mark_failed(a, 'friend', category='send_rejected', reason='8610', retryable=False, now=t)
     a['failure_queue'] = {'friend': {'category': 'send_rejected', 'lastAttemptAt': t.isoformat(timespec='seconds'), 'serverReceipt': {
@@ -36,6 +43,8 @@ class RefusalRetryTests(unittest.TestCase):
     def setUp(self):
         self.env = patch.dict('os.environ', {'SPARKFLOW_MANUAL_RUN': '', 'SPARKFLOW_FALLBACK_PHASE': '', 'SPARKFLOW_TIMEZONE': 'Asia/Shanghai'})
         self.env.start(); self.addCleanup(self.env.stop)
+        self.risk_token = streak_state.MANUAL_RISK_RETRY.set(True)
+        self.addCleanup(lambda: streak_state.MANUAL_RISK_RETRY.reset(self.risk_token))
 
     def test_cooled_8101_is_due_only_at_final_fallback(self):
         self.assertEqual(tasks._select_due_targets(account(), WINDOW, NOW)[0], [])

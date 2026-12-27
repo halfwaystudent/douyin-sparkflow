@@ -33,9 +33,9 @@ class SendConsoleRecordTests(unittest.TestCase):
  def test_every_target_action_renders_record_and_generation_fields(self):
   from pathlib import Path
   import re
-  template=(Path(__file__).resolve().parents[1]/'webui/templates/send_console.html').read_text()
+  template=(Path(__file__).resolve().parents[1]/'webui/templates/send_console.html').read_text(encoding='utf-8')
   forms=[body for body in re.findall(r'<form\b(.*?)</form>',template,re.S) if '/retry-target' in body or '/mark-target-unconfirmed' in body]
-  self.assertEqual(6,len(forms))
+  self.assertEqual(7,len(forms))
   for body in forms:
    self.assertIn('name="account_ref"',body);self.assertIn('name="login_generation"',body)
    self.assertIn('?ref=',body);self.assertIn('generation=',body)

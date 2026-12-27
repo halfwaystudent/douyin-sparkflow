@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from core import automatic_recovery as A, recovery_queue as Q, tasks
+from core import automatic_recovery as A, recovery_queue as Q, tasks, streak_state
 from tests import test_automatic_recovery as recovery_fixtures
 from tests.test_automatic_recovery import CFG, recovery_store
 from tests.test_refusal_8101_fallback import refused_8101
@@ -46,6 +46,9 @@ def record_refusal(user, now, receipt_fixture=refused_8101, **kwargs):
 @pytest.fixture(autouse=True)
 def queue_timezone(monkeypatch):
     monkeypatch.setenv('SPARKFLOW_TIMEZONE', 'Asia/Shanghai')
+    token = streak_state.MANUAL_RISK_RETRY.set(True)
+    yield
+    streak_state.MANUAL_RISK_RETRY.reset(token)
 
 
 def test_three_retries_across_durable_claims_for_8101():

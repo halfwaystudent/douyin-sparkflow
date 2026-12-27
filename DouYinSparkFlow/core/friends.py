@@ -952,7 +952,9 @@ async def _fetch_account_friends_once(
                 else:
                     await route.abort()
 
-            await context.route('**/*', guard_friend_refresh_routes)
+            route = getattr(context, 'route', None)
+            if route is not None:
+                await route('**/*', guard_friend_refresh_routes)
             route_web_socket = getattr(context, 'route_web_socket', None)
             if route_web_socket is not None:
                 await route_web_socket('**/*', im_ui.deny_refresh_socket)

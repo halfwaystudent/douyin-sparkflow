@@ -154,7 +154,7 @@ class RecoveryCallerTests(unittest.TestCase):
     @staticmethod
     def fresh():
         return {'account_ref': 'synthetic-account', 'login_generation': 'synthetic-generation',
-                'username': 'synthetic', 'unique_id': 'synthetic', 'targets': ['friend'],
+                'username': 'synthetic', 'unique_id': '1234567890', 'platform_uid': '1234567890', 'identity_binding': {'source': 'creator_im_user_token', 'version': 1, 'method': 'same_uid'}, 'targets': ['friend'],
                 'enabled': True, 'cookies': [{'name': 'sessionid', 'value': 'synthetic', 'expires': -1}]}
 
     def test_real_transaction_claim_is_single_use_and_reads_back(self):
