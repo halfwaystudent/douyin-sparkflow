@@ -167,7 +167,8 @@ class DashboardProgressRenderingTests(unittest.TestCase):
         self.assertNotIn("今日发送均已确认", html)
         detail = self._render(summary, [account], template="send_console.html")
         self.assertIn('data-overview-value="sentTotal">11<', detail)
-        self.assertIn('data-overview-value="weakSent">11<', detail)
+        self.assertIn('data-overview-value="pageEcho">11<', detail)
+        self.assertIn('data-overview-value="receiptOnly">0<', detail)
 
     def test_mixed_evidence_separates_confirmations_from_receipts(self):
         summary = _summary(
@@ -192,7 +193,8 @@ class DashboardProgressRenderingTests(unittest.TestCase):
         self.assertIn("已确认 2/10", html)
         detail = self._render(summary, [account], template="send_console.html")
         self.assertIn('data-overview-value="sentTotal">6<', detail)
-        self.assertIn('data-overview-value="weakSent">4<', detail)
+        self.assertIn('data-overview-value="pageEcho">3<', detail)
+        self.assertIn('data-overview-value="receiptOnly">1<', detail)
         self.assertIn('data-overview-value="confirmed">2<', detail)
 
     def test_strong_only_keeps_the_original_single_segment(self):

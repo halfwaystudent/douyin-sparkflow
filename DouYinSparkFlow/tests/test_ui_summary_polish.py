@@ -6,7 +6,6 @@ from playwright.async_api import async_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "webui" / "static"
-TEMPLATE = ROOT / "webui" / "templates" / "send_console.html"
 
 
 class UiSummaryPolishBrowserTests(unittest.IsolatedAsyncioTestCase):
@@ -65,6 +64,8 @@ class UiSummaryPolishBrowserTests(unittest.IsolatedAsyncioTestCase):
             await page.locator("[data-today-summary-text]").text_content(),
         )
         summary = page.locator("[data-today-summary]")
+        for field, count in (("confirmed", "1"), ("pageEcho", "3"), ("receiptOnly", "4")):
+            self.assertEqual(count, await page.locator(f'[data-overview-value="{field}"]').text_content())
         self.assertEqual("attention", await summary.get_attribute("data-summary-state"))
         self.assertFalse(await summary.evaluate("node => node.classList.contains('good')"))
         self.assertEqual(
@@ -127,29 +128,44 @@ class UiSummaryPolishBrowserTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SendConsoleTemplateSemanticsTests(unittest.TestCase):
+    def render_console(self, strong=0, echo=0, receipt=0):
+        from webui import app
+        from tests.test_console_rendering import _summary
+        summary = _summary(total_targets=strong + echo + receipt, today_confirmed_targets=strong,
+                           today_page_echo_targets=echo, today_receipt_only_targets=receipt)
+        return app.templates.env.get_template("send_console.html").render(
+            ops={"send_console": {"summary": summary, "accounts": []}, "task_lock": {}},
+            principal={"username": "demo", "role": "admin"}, is_admin=True, csrf_token="fixture",
+            send_filters={"status": "all", "accounts": [], "query": ""},
+        )
+
     def test_first_render_weak_evidence_is_not_a_green_success(self):
-        text=TEMPLATE.read_text(encoding='utf-8')
-        self.assertIn('summary.today_page_echo_targets', text[text.index('data-today-summary')-400:text.index('data-today-summary')])
-        self.assertIn('summary.today_receipt_only_targets', text[text.index('data-today-summary')-400:text.index('data-today-summary')])
+        for echo, receipt in [(1, 0), (0, 1), (1, 1)]:
+            with self.subTest(echo=echo, receipt=receipt):
+                html = self.render_console(echo=echo, receipt=receipt)
+                self.assertIn('<article class="metric-card info" data-send-evidence>', html)
+                self.assertIn('data-overview-value="confirmed">0<', html)
+                self.assertIn(f'data-overview-value="sentTotal">{echo + receipt}<', html)
 
     def test_attention_count_does_not_promise_retry_of_every_unknown(self):
         templates = ROOT / 'webui/templates'
-        for name in ('dashboard.html', 'settings.html', 'send_console.html'):
+        # Settings includes its action forms from _panel_ops.html.
+        for name, warning in [('dashboard.html', '不会混入拒收、待核对或已发目标'),
+                              ('_panel_ops.html', '结果不明的目标不会自动重发'),
+                              ('send_console.html', '不包含结果待核对或已获平台正向回执的目标')]:
             with self.subTest(name=name):
                 text=(templates/name).read_text(encoding='utf-8')
                 self.assertNotIn('将补发 {{',text)
-                self.assertIn('结果不明的目标不会自动重发',text)
+                self.assertIn(warning, text)
+                self.assertNotIn('action="/ops/run-now"', text)
 
     def test_sent_total_counts_both_weak_evidence_kinds(self):
-        template = TEMPLATE.read_text(encoding="utf-8")
-
-        self.assertIn(
-            'data-overview-value="sentTotal">{{ summary.today_confirmed_targets + summary.today_page_echo_targets + summary.today_receipt_only_targets }}',
-            template,
-        )
-        self.assertIn("已发送（今日，含弱证据）", template)
-        self.assertIn("弱证据：仅页面回显", template)
-        self.assertIn("仅回执未确认", template)
+        html = self.render_console(strong=1, echo=2, receipt=4)
+        self.assertIn('有发送证据', html)
+        self.assertIn('data-overview-value="sentTotal">7<', html)
+        self.assertIn('强确认 <b data-overview-value="confirmed">1<', html)
+        self.assertIn('仅回显 <b data-overview-value="pageEcho">2<', html)
+        self.assertIn('仅回执 <b data-overview-value="receiptOnly">4<', html)
 
 
 if __name__ == "__main__":

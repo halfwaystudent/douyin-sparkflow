@@ -50,19 +50,26 @@ class ManualLoginTests(unittest.TestCase):
                             return route.fulfill(status=404, body="")
 
                         page.route("**/*", respond)
-                        page.goto("https://app.test:8789/manual-login", wait_until="commit")
+                        # The automatic return can navigate before DOMContentLoaded.
+                        # For a manual return, wait for the deferred click handler.
+                        page.goto("https://app.test:8789/manual-login",
+                                  wait_until="commit" if mode == "auto" else "domcontentloaded")
                         if mode != "auto":
                             back = page.locator("[data-manual-back]")
                             back.tap() if mobile else back.click()
-                        page.wait_for_url("https://app.test:8787/login-workspace*")
+                        page.wait_for_url("https://app.test:8787/login-workspace*", wait_until="domcontentloaded")
                         self.assertNotIn(workspace["ticket"], page.url)
                         page.wait_for_function("""() => !document.getElementById('login-desktop-status-text')
                             .textContent.includes('正在检查登录工作区')""")
                         if mode != "queued":
-                            page.wait_for_timeout(500)
+                            page.wait_for_function("""() => document.getElementById('login-desktop-controls')
+                                .dataset.workspaceActive === '1'""")
+                            page.wait_for_function("""() => performance.getEntriesByType('resource')
+                                .some(r => new URL(r.name).pathname === '/login-desktop/status')""")
                             self.assertIn("/login-desktop/status", requests)
-                        self.assertEqual(mode in {"auto", "early", "logged_in"},
-                                         page.locator(".login-desktop-save").is_visible())
+                        save = page.locator(".login-desktop-save")
+                        save.wait_for(state="visible" if mode in {"auto", "early", "logged_in"} else "hidden")
+                        self.assertEqual(1, save.count())
                         self.assertNotIn("/login-desktop/save", requests)
                         self.assertNotIn("/login-desktop/release", requests)
                         self.assertEqual([], errors)

@@ -98,10 +98,10 @@
       <div class="metric-value" data-overview-value="total">{{ summary.total_targets }}</div>
       <div class="metric-help">{{ summary.enabled_accounts }} 个账号</div>
     </article>
-    <article class="metric-card success">
-      <div class="metric-label"><i data-lucide="badge-check" aria-hidden="true"></i>有发送证据</div>
+    <article class="metric-card info" data-send-evidence>
+      <div class="metric-label"><i data-lucide="list-checks" aria-hidden="true"></i>有发送证据</div>
       <div class="metric-value" data-overview-value="sentTotal">{{ summary.today_confirmed_targets + summary.today_page_echo_targets + summary.today_receipt_only_targets }}</div>
-      <div class="metric-help">强确认 <b data-overview-value="confirmed">{{ summary.today_confirmed_targets }}</b> · 仅回显／仅回执 <b data-overview-value="weakSent">{{ summary.today_page_echo_targets + summary.today_receipt_only_targets }}</b></div>
+      <div class="metric-help">强确认 <b data-overview-value="confirmed">{{ summary.today_confirmed_targets }}</b> · 仅回显 <b data-overview-value="pageEcho">{{ summary.today_page_echo_targets }}</b> · 仅回执 <b data-overview-value="receiptOnly">{{ summary.today_receipt_only_targets }}</b></div>
     </article>
     <article class="metric-card danger">
       <div class="metric-label"><i data-lucide="triangle-alert" aria-hidden="true"></i>需处理</div>

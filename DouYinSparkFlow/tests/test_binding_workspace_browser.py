@@ -27,7 +27,8 @@ class BindingWorkspaceBrowserTests(unittest.IsolatedAsyncioTestCase):
           window.setInterval = callback => { intervals.push(callback); return intervals.length; };
           window.requests = [];
           window.active = {state:'active',active:true,ticket:'ticket-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',login_generation:'generation-1',remaining_seconds:180};
-          window.closed = {state:'closed',active:false,ticket:''};
+          window.closedWorkspace = {state:'closed',active:false,ticket:''};
+          window.currentWorkspace = active;
           window.pendingHeartbeat = null;
           window.deferHeartbeat = false;
           window.timeoutSave = false;
@@ -39,12 +40,16 @@ class BindingWorkspaceBrowserTests(unittest.IsolatedAsyncioTestCase):
             if (url.endsWith('/heartbeat') && deferHeartbeat) return new Promise(resolve => { pendingHeartbeat = () => resolve(respond({ok:true,workspace:active})); });
             if (url.endsWith('/save') && timeoutSave) return new Promise((resolve,reject) => options.signal.addEventListener('abort',()=>reject(new DOMException('Timeout','AbortError'))));
             if (url.endsWith('/save') && window.rolledBackSave) return new Response(JSON.stringify({ok:false,binding_pending:false,error:'本次登录改动已撤回'}), {status:503,headers:{'content-type':'application/json'}});
-            if (url.endsWith('/close')) return respond({ok:true,workspace:closed});
-            if (url.endsWith('/save')) return respond({ok:true,workspace:closed,verification:'pending',account:{account_ref:'a1',unique_id:'111',username:'本人'}});
-            if (url.endsWith('/open')) return respond({ok:true,state:'active',workspace:active});
-            if (url.endsWith('/status') && window.recoveryMode) return respond({ok:true,workspace:closed});
+            if (url.endsWith('/close') || url.endsWith('/save')) currentWorkspace = closedWorkspace;
+            if (url.endsWith('/close')) return respond({ok:true,workspace:currentWorkspace});
+            if (url.endsWith('/save')) return respond({ok:true,workspace:currentWorkspace,verification:'pending',account:{account_ref:'a1',unique_id:'111',username:'本人'}});
+            if (url.endsWith('/open')) {
+              currentWorkspace = active;
+              return respond({ok:true,state:'active',workspace:active});
+            }
+            if (url.endsWith('/status') && window.recoveryMode) return respond({ok:true,workspace:closedWorkspace});
             if (url.includes('/accounts/binding-status')) return respond({ok:true,accounts:[]});
-            return respond({ok:true,workspace:active,logged_in:true,username:"本人"});
+            return respond({ok:true,workspace:currentWorkspace,logged_in:currentWorkspace.active,username:"本人"});
           };
         }""")
         await self.page.add_script_tag(path=str(SCRIPT))
@@ -55,13 +60,14 @@ class BindingWorkspaceBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.runtime.stop()
 
     async def test_late_heartbeat_cannot_restore_a_closed_workspace(self):
-        await self.page.evaluate("deferHeartbeat=true; intervals.forEach(callback=>callback())")
+        await self.page.evaluate("deferHeartbeat=true; window.inFlight = Promise.all(intervals.map(callback=>callback())); void 0")
         await self.page.wait_for_function("pendingHeartbeat !== null")
         await self.page.evaluate("intervals.forEach(callback=>callback())")
         self.assertEqual(1, await self.page.evaluate("requests.filter(item=>item.url.endsWith('/heartbeat')).length"))
         await self.page.locator(".login-desktop-close").click()
-        await self.page.evaluate("pendingHeartbeat()")
         await self.page.wait_for_function("document.getElementById('login-desktop-controls').dataset.workspaceActive==='0'")
+        await self.page.evaluate("pendingHeartbeat(); inFlight")
+        self.assertEqual("0", await self.page.locator("#login-desktop-controls").get_attribute("data-workspace-active"))
         self.assertEqual("", await self.page.locator("#login-desktop-controls").get_attribute("data-workspace-ticket"))
 
     async def test_recovery_preserves_explicit_relogin_target(self):
