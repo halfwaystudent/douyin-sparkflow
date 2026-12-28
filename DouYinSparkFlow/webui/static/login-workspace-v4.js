@@ -45,6 +45,7 @@
       qrTicket = nextTicket;
       loggedIn = false;
     }
+    if (active && root.dataset.workspaceLogin === 'logged_in') loggedIn = true;
     page.classList.toggle('workspace-active', active);
     page.querySelectorAll('[data-when-active]').forEach((el) => { el.hidden = !active; });
     page.querySelectorAll('[data-when-inactive]').forEach((el) => { el.hidden = active; });
@@ -56,6 +57,7 @@
     if (!active) stopQrLoop();
     else if (loggedIn) {
       stopQrLoop();
+      clearQrImage();
       if (qrStatus) qrStatus.textContent = '已登录，请核对账号后手动保存。';
     } else if (mode === 'qr' && !qrAbort && !refreshing && !qrObjectUrl && qrTimer === null) scheduleQr(200);
     if (refreshBtn) refreshBtn.disabled = !active || Boolean(refreshing) || (loggedIn && mode === 'qr');
