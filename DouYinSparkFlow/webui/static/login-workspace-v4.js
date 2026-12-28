@@ -45,7 +45,6 @@
       qrTicket = nextTicket;
       loggedIn = false;
     }
-    if (active && root.dataset.workspaceLogin === 'logged_in') loggedIn = true;
     page.classList.toggle('workspace-active', active);
     page.querySelectorAll('[data-when-active]').forEach((el) => { el.hidden = !active; });
     page.querySelectorAll('[data-when-inactive]').forEach((el) => { el.hidden = active; });
@@ -104,7 +103,7 @@
     const controller = new AbortController();
     qrAbort = controller;
     const requestedTicket = ticket();
-    const current = () => qrAbort === controller && isActive() && requestedTicket === ticket();
+    const current = () => qrAbort === controller && isActive() && !loggedIn && requestedTicket === ticket();
     let retryDelay = 3500;
     try {
       const res = await fetch('/login-desktop/qr', {
@@ -206,6 +205,11 @@
   });
 
   const observer = new MutationObserver((changes) => {
+    if (root.dataset.workspaceLogin === 'logged_in'
+      && (qrAbort || qrObjectUrl)
+      && changes.some(c => c.attributeName === 'data-workspace-login')) {
+      loggedIn = true;
+    }
     if (root.dataset.workspaceLogin === 'logged_out' && changes.some(c => c.attributeName === 'data-workspace-login')) {
       loggedIn = false;
     }
