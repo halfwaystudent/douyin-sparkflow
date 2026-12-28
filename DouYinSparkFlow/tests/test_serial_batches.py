@@ -1,7 +1,7 @@
 """Synthetic accounts only. No browser, notifications or network."""
 import asyncio
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta
 from unittest.mock import patch
 from core import unified_schedule as u, personal_streak as p, tasks as t
 from tests import test_window_grace as windows
@@ -60,7 +60,13 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         c=cfg.get_config(force_reload=True)
         c['dailySendWindow']['scheduleIntervalMinutes']=12
         cfg.save_config(c)
-        self.assertIn('12-28',ops.get_schedule_snapshot()['nextTriggerDisplay'])
+        snapshot_now = datetime.now(ops._schedule_timezone()).replace(
+            hour=20, minute=0, second=0, microsecond=0,
+        )
+        self.assertIn(
+            snapshot_now.strftime('%m-%d'),
+            ops.get_schedule_snapshot(now=snapshot_now)['nextTriggerDisplay'],
+        )
         self.assertEqual('10:00-20:00/20m', ops.preview_daily_schedule('10:00-20:00/12m')['label'])
         self.assertEqual(u.next_check(START+timedelta(seconds=10)),START+timedelta(minutes=12))
         self.assertEqual(u.next_check(START-timedelta(seconds=10)),START)

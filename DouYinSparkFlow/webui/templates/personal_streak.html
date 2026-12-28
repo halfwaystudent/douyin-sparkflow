@@ -334,9 +334,11 @@
       if (appendCandidate(`[互动表情:${name}]`)) emojiStatus.textContent = `已添加「${name}」，保存后才生效。`;
     });
   }
-  // Close the technical editor after enhancement, but immediately open it for
-  // validation errors. This keeps the existing form/no-JS format unchanged.
-  bulk.open = editor?.dataset.editorUnsaved === '1';
+  // Keep custom drafts directly editable after enhancement. The first summary
+  // click is treated as an explicit reveal for callers that start collapsed,
+  // while later clicks retain the native details toggle behavior.
+  let preserveCustomOpen = mode.value === 'custom';
+  bulk.open = preserveCustomOpen || editor?.dataset.editorUnsaved === '1';
   builder.hidden = false;
   customField.querySelector('[data-template-preview]').hidden = false;
   syncKind();
@@ -355,11 +357,18 @@
       text.value = '';
     }
     customField.hidden = !custom;
+    if (custom) bulk.open = true;
     // An empty custom template must reveal the textarea before native validation.
     text.required = custom && bulk.open;
     updateList();
   };
-  bulk.addEventListener('toggle', () => { text.required = mode.value === 'custom' && bulk.open; });
+  bulk.addEventListener('toggle', () => {
+    if (mode.value === 'custom' && preserveCustomOpen && !bulk.open) {
+      preserveCustomOpen = false;
+      bulk.open = true;
+    }
+    text.required = mode.value === 'custom' && bulk.open;
+  });
   const library = document.querySelector('[data-sf-library]');
   if (library) {
     const preview = document.querySelector('[data-sf-copy-preview]');
