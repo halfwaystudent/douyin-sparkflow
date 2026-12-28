@@ -193,9 +193,18 @@
   </div>
   {% endif %}
 </div>
+{% if is_admin|default(false) %}
+<section class="card" data-host-status aria-labelledby="dashboard-host-status-title">
+  <h2 class="card-title" id="dashboard-host-status-title"><i data-lucide="activity" aria-hidden="true"></i>服务状态</h2>
+  <p class="muted compact" data-host-status-message>状态待查询</p>
+  <ul class="status-list" data-host-status-list hidden></ul>
+  <button class="button button-quiet button-sm" type="button" data-host-status-retry hidden>重新检查</button>
+</section>
+{% endif %}
 {% endblock %}
 {% block scripts %}
 <script defer src="{{ asset_url('retry-ajax.js') }}"></script>
+{% if is_admin|default(false) %}<script defer src="{{ asset_url('host-status.js') }}"></script>{% endif %}
 <script>
   (function () {
     var manualMode = new URLSearchParams(window.location.search).get('flame_sync') === '1';

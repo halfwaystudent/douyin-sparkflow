@@ -370,8 +370,11 @@ def _is_global_recovery_context():
 def _browser_prelaunch_targets(user, targets, allow_retry, *, scope_user=None):
     from core import refusal_retry, unified_schedule
     source = user if scope_user is None else scope_user
-    risk_paused = streak_state.platform_risk_active(user) or streak_state.refusal_8101_active(user)
-    if risk_paused and not (allow_retry or streak_state.manual_risk_retry_active()):
+    platform_risk_paused = streak_state.platform_risk_active(user)
+    refusal_8101_paused = streak_state.refusal_8101_active(user)
+    if platform_risk_paused or (
+            refusal_8101_paused
+            and not (allow_retry or streak_state.manual_risk_retry_active())):
         return []
     if source.get(unified_schedule.TICKET):
         eligible = [target for target in targets if unified_schedule.permitted(source, target)]
@@ -3527,8 +3530,11 @@ def manual_send_bucket(account, target, now, manual_override=False):
     """Classify a target for explicit bulk buttons, without affecting auto-retry."""
     from core import unified_schedule
     risk_manual = bool(manual_override or streak_state.manual_risk_retry_active())
-    risk_paused = streak_state.platform_risk_active(account, now) or streak_state.refusal_8101_active(account, now)
-    if risk_paused and not risk_manual:
+    # The explicit manual risk context is limited to 8101.  8610 remains a
+    # hard account-level pause even when a retry is requested.
+    risk_paused = streak_state.platform_risk_active(account, now)
+    refusal_8101_paused = streak_state.refusal_8101_active(account, now)
+    if risk_paused or (refusal_8101_paused and not risk_manual):
         return 'blocked'
     if not account.get('enabled', True) or target not in (account.get('targets') or []):
         return None

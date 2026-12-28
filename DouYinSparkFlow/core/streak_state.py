@@ -1841,7 +1841,24 @@ def platform_risk_active(account, now=None):
         return False
     try:
         expiry = datetime.fromisoformat(until)
-        return expiry.tzinfo is None or _now(now) < expiry
+        current = _now(now)
+        if expiry.tzinfo is None or current < expiry:
+            return True
+        # Some legacy rows persisted a short-lived timestamp. Preserve the
+        # same-day refusal fallback so an expired legacy field cannot reopen a
+        # platform-risk account before the schedule day changes.
+        failures = account.get("failure_queue")
+        if not isinstance(failures, dict) or not failures:
+            return False
+        zone = _state_schedule_timezone()
+        today = current.astimezone(zone).date()
+        return any(
+            isinstance(entry, dict)
+            and entry.get("category") == "send_rejected"
+            and platform_refusal(entry.get("serverReceipt"))
+            and (_parse_time(entry.get("lastAttemptAt"), zone) or current).date() == today
+            for entry in failures.values()
+        )
     except (ValueError, TypeError):
         return True
 
@@ -1877,7 +1894,21 @@ def refusal_8101_active(account, now=None):
         return False
     try:
         expiry = datetime.fromisoformat(until)
-        return expiry.tzinfo is None or _now(now) < expiry
+        current = _now(now)
+        if expiry.tzinfo is None or current < expiry:
+            return True
+        failures = account.get("failure_queue")
+        if not isinstance(failures, dict) or not failures:
+            return False
+        zone = _state_schedule_timezone()
+        today = current.astimezone(zone).date()
+        return any(
+            isinstance(entry, dict)
+            and entry.get("category") == "send_rejected"
+            and platform_8101_refusal(entry.get("serverReceipt"))
+            and (_parse_time(entry.get("lastAttemptAt"), zone) or current).date() == today
+            for entry in failures.values()
+        )
     except (ValueError, TypeError):
         return True
 

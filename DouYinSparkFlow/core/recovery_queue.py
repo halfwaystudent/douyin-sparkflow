@@ -71,6 +71,11 @@ def allowed_now(now, day=None, config=None):
     return (local.hour, local.minute) >= (10, 0) and (local.hour, local.minute) < (23, 50)
 
 
+def _risk_pause_blocks_queue(account, now):
+    """Keep platform-risk (8610) rows out of the queue."""
+    return streak_state.platform_risk_active(account, now)
+
+
 def _retry_attempts(row):
     # Legacy sequence mixed initial/unsent claims with refusal retries; it
     # cannot prove how many of either occurred. Count from the first new claim.
@@ -317,7 +322,7 @@ def schedule_target(account, target, now, source_at, kind):
 
 
 def due(account, target, now):
-    if streak_state.platform_risk_active(account, now):
+    if _risk_pause_blocks_queue(account, now):
         return False
     config = get_config(force_reload=True)
     if not enabled(config) or not allowed_now(now, config=config):
@@ -329,7 +334,7 @@ def due(account, target, now):
 
 
 def reserve(account, target, now, run_id, first=False):
-    if streak_state.platform_risk_active(account, now):
+    if _risk_pause_blocks_queue(account, now):
         return None
     config = get_config(force_reload=True)
     if not enabled(config) or not allowed_now(now, config=config) or not isinstance(run_id, str) or not run_id:
@@ -355,7 +360,7 @@ def reserve(account, target, now, run_id, first=False):
 
 
 def reservation_matches(account, target, now, run_id, token):
-    if streak_state.platform_risk_active(account, now):
+    if _risk_pause_blocks_queue(account, now):
         return False
     config = get_config(force_reload=True)
     if not enabled(config) or not allowed_now(now, config=config) or not isinstance(token, dict) or not isinstance(run_id, str):

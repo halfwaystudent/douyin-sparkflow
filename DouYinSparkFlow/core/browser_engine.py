@@ -204,7 +204,10 @@ def _verified_executable(raw_path: str, expected_digest: str) -> str:
         info = path.stat()
     except OSError as exc:
         raise BrowserEngineError("fingerprint executable is unavailable") from exc
-    if not stat.S_ISREG(info.st_mode) or not (info.st_mode & 0o111):
+    # Windows does not expose a meaningful POSIX executable bit.  The launch
+    # API performs the platform-specific executable validation, while this
+    # layer still requires a regular file and verifies its exact digest.
+    if not stat.S_ISREG(info.st_mode) or (os.name != "nt" and not (info.st_mode & 0o111)):
         raise BrowserEngineError("fingerprint executable is not executable")
     resolved = path.resolve(strict=True)
     if resolved != path:

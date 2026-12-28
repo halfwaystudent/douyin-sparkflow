@@ -3,12 +3,36 @@
 from webui.text_clean import clean_display_name
 
 
+class _PickerProjection(dict):
+    """Public cache fields with a non-enumerated friend-label compatibility view.
+
+    The picker endpoint serializes only candidate names and group ids. Older
+    refresh callers still read ``projection["friendItems"]`` directly, so keep
+    that lookup available without putting the potentially large label list in
+    the JSON payload or equality/key iteration.
+    """
+
+    def __init__(self, friends, groups, friend_items):
+        super().__init__(friends=friends, groups=groups)
+        self._friend_items = friend_items
+
+    def __getitem__(self, key):
+        if key == "friendItems":
+            return self._friend_items
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        if key == "friendItems":
+            return self._friend_items
+        return super().get(key, default)
+
+
 def _picker_key(name):
     s = str(name or '').replace('\r', ' ').replace('\n', ' ')
     return s.strip() or s
 
 
-def picker_cache(account):
+def picker_cache(account, *, include_friend_items=False):
     candidates = account.get("friends_cache") or []
     if not isinstance(candidates, list):
         candidates = []
@@ -67,4 +91,4 @@ def picker_cache(account):
         seen.add(conversation_id)
         name = group.get("name")
         groups.append({"conversationId": conversation_id, "name": name.strip() if isinstance(name, str) and name.strip() else "未命名群"})
-    return {"friends": keys, "groups": groups, "friendItems": friend_items}
+    return _PickerProjection(keys, groups, friend_items)

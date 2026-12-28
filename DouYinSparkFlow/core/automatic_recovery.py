@@ -47,14 +47,36 @@ def _blocked_target(account, target, now):
             or streak_state.attempt_in_progress(account, target, now))
 
 
+def _risk_pause_blocks_recovery(account, now):
+    """Keep 8610 paused while allowing an explicit 8101 retry context.
+
+    The manual retry context is an explicit, request-scoped opt-in. It only
+    relaxes the same-day 8101 pause. Platform risk (8610) remains a hard stop,
+    as do all other account-health failures checked below.
+    """
+    if streak_state.platform_risk_active(account, now):
+        return True
+    return (streak_state.refusal_8101_active(account, now)
+            and not streak_state.manual_risk_retry_active())
+
+
+def _healthy_for_recovery(account, now):
+    health = streak_state.preflight_account(account, now)
+    if health.get('healthy'):
+        return True
+    return (streak_state.manual_risk_retry_active()
+            and health.get('category') == 'platform_risk_8101'
+            and streak_state.refusal_8101_active(account, now))
+
+
 def permitted(account, target, now, *, source=None):
     """Recheck against a fresh ledger, never a stale planner result."""
     t = _tasks()
     source = source if source is not None else account
-    if (streak_state.platform_risk_active(account, now)
+    if (_risk_pause_blocks_recovery(account, now)
             or not Q.enabled() or not Q.allowed_now(now)
             or not account.get('enabled', True)
-            or not streak_state.preflight_account(account, now).get('healthy')
+            or not _healthy_for_recovery(account, now)
             or account.get('browser_cleanup_blocked')
             or Q.account_blocked(account, now)
             or t._account_paused_by_failure_today(account, now)
@@ -138,7 +160,7 @@ def dispatch_allowed(user, now=None, target=None):
             streak_state.target_keys_match(fresh, target, x) for x in fresh.get('targets') or []):
         return False
     if (not fresh.get('enabled', True)
-            or not streak_state.preflight_account(fresh, now).get('healthy')
+            or not _healthy_for_recovery(fresh, now)
             or fresh.get('browser_cleanup_blocked') or Q.account_blocked(fresh, now)):
         return False
     # Sample after the ledger read as it can delay a queued Enter past cutoff.
@@ -164,7 +186,7 @@ def claim(user, target, run_id):
         fresh = streak_state.find_matching_account(accounts, user)
         if (not Q.allowed_now(now, day=ticket.get('day'))
                 or fresh is None or not fresh.get('enabled', True)
-                or not streak_state.preflight_account(fresh, now).get('healthy')
+                or not _healthy_for_recovery(fresh, now)
                 or not permitted(fresh, target, now, source=user)):
             return None, False
         row = Q.target_entry(fresh, target, now)

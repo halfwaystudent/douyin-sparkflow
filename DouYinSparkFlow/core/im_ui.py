@@ -30,6 +30,7 @@ Selectors and labels below were verified against the public bundles
 """
 
 import asyncio
+import inspect
 from urllib.parse import urlsplit
 
 # Row + title selectors, verified in the public bundle.
@@ -78,13 +79,24 @@ async def is_saas_ui(page) -> bool:
     SaaS page into the legacy XPath collectors.
     """
     viewport = page.locator(SAAS_VIEWPORT_MARKER)
-    if await viewport.count() == 0:
+    if inspect.isawaitable(viewport):
+        viewport = await viewport
+    count = viewport.count()
+    if inspect.isawaitable(count):
+        count = await count
+    if count == 0:
         return False
     # A retained hidden shell can precede the current mounted shell during a
     # micro-frontend transition. Inspect every match, rather than treating the
     # first hidden node as proof that the active SaaS page is absent.
-    for index in range(await viewport.count()):
-        if await viewport.nth(index).is_visible():
+    for index in range(count):
+        item = viewport.nth(index)
+        if inspect.isawaitable(item):
+            item = await item
+        visible = item.is_visible()
+        if inspect.isawaitable(visible):
+            visible = await visible
+        if visible:
             return True
     return False
 

@@ -3125,7 +3125,7 @@ def create_app():
             state="done",
             stage="done",
             friends=list(friends),
-            friendItems=next((picker_cache(a)["friendItems"] for a in (get_userData(force_reload=True) or []) if isinstance(a, dict) and a.get("account_ref") == account_ref), []),
+            friendItems=next((picker_cache(a, include_friend_items=True)["friendItems"] for a in (get_userData(force_reload=True) or []) if isinstance(a, dict) and a.get("account_ref") == account_ref), []),
             updatedAt=updated_at,
             scanComplete=scan_complete,
             indexUpdated=index_updated,
@@ -3864,7 +3864,7 @@ def create_app():
         return JSONResponse(
             {
                 "friends": friends,
-                "friendItems": next((picker_cache(a)["friendItems"] for a in (get_userData(force_reload=True) or []) if isinstance(a, dict) and a.get("unique_id") == unique_id), []),
+                "friendItems": next((picker_cache(a, include_friend_items=True)["friendItems"] for a in (get_userData(force_reload=True) or []) if isinstance(a, dict) and a.get("unique_id") == unique_id), []),
                 "updated_at": updated_at,
                 "previous_updated_at": previous_updated_at,
                 "scan_complete": scan_complete,
