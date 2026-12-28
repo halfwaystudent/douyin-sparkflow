@@ -24,7 +24,7 @@
 <div class="v3-d-head">
   <span class="v3-d-flame {{ 'lit' if item.lit }}">{{ flame_svg(item) }}</span>
   <div class="v3-d-head-copy">
-    <h3>{{ item.target|display_name }}</h3>
+    <h3>{{ item.target }}</h3>
     <p>{{ item.accountName }}（尾号 {{ item.uidTail }}）</p>
   </div>
   <span class="v3-d-pill {{ 'ok' if item.flameState == 1 else ('warn' if item.flameState == 3 else '') }}">
@@ -78,6 +78,9 @@
   </header>
 {% endblock %}
 {% block content %}
+<div class="v3-personal-entry" style="margin-bottom:14px">
+  <a class="section-link" href="/preferences/streak">我的续火花</a>
+</div>
 {% set tv = today_view if today_view is defined else none %}
 <div class="v3-today" data-lite-live>
   {% if tv %}
@@ -136,12 +139,12 @@
       <div class="v3-sec-head"><h2>{{ g.name }}</h2><span>已确认 {{ g.count }}/{{ g.total }}</span></div>
       <div class="v3-list">
         {% for item in g.targetRows %}
-        <div class="v3-target-row {{ 'is-active' if item.itemKey == tv.firstKey }}" role="button" tabindex="0" data-item-id="{{ item.itemKey }}" aria-label="查看 {{ item.target|display_name }} 的发送状态">
+          <div class="v3-target-row {{ 'is-active' if item.itemKey == tv.firstKey }}" role="button" tabindex="0" data-item-id="{{ item.itemKey }}" aria-label="查看 {{ item.target }} 的发送状态">
           <span class="v3-flame-cell {{ 'lit' if item.flameState == 1 else ('recover' if item.flameState == 3 else '') }}" title="{% if item.flameState == 1 %}火花已亮{% elif item.flameState == 2 %}火花待互动{% elif item.flameState == 3 %}断火恢复窗口{% else %}暂无火花状态{% endif %}">
             {{ flame_svg(item) }}
             <span class="v3-flame-days"><b>{{ item.flameDays if item.flameDays is not none else '—' }}</b>{% if item.flameDays is not none %}<small>天</small>{% endif %}</span>
           </span>
-          <span class="v3-row-copy"><b>{{ item.target|display_name }}</b><small>{{ item.sub }}</small></span>
+          <span class="v3-row-copy"><b>{{ item.target }}</b><small>{{ item.sub }}</small></span>
           <span class="v3-row-end">
             <span class="v3-send-state {{ item.sendCls }}">{{ item.sendLabel }}</span>
             {{ retry_button(item) }}

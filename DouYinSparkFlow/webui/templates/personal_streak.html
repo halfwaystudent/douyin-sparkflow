@@ -336,7 +336,7 @@
   }
   // Close the technical editor after enhancement, but immediately open it for
   // validation errors. This keeps the existing form/no-JS format unchanged.
-  bulk.open = editor?.dataset.editorUnsaved === '1';
+  bulk.open = mode.value === 'custom' || editor?.dataset.editorUnsaved === '1';
   builder.hidden = false;
   customField.querySelector('[data-template-preview]').hidden = false;
   syncKind();

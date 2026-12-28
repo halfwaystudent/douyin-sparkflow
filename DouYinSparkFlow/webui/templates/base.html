@@ -69,6 +69,7 @@
         <a class="v3-side-link {{ 'active' if active_key == 'accounts' }}" href="/accounts" aria-current="{{ 'page' if active_key == 'accounts' else 'false' }}">{{ icon_svg('users') }}<span>账号</span></a>
         <a class="v3-side-link {{ 'active' if active_key == 'login' }}" href="/login-workspace" aria-current="{{ 'page' if active_key == 'login' else 'false' }}">{{ icon_svg('scan-qr-code') }}<span>登录工作区</span></a>
         <a class="v3-side-link {{ 'active' if active_key == 'me' and nav != 'send_console' }}" href="/me" aria-current="{{ 'page' if (active_key == 'me' and nav != 'send_console') else 'false' }}">{{ icon_svg('users-round') }}<span>我的</span></a>
+        {% if req_path == '/' %}<div class="rail" aria-label="个人设置" style="position:static;height:auto;margin:8px 0 0;padding:0;border:0;border-radius:0;background:none;box-shadow:none;overflow:visible"><a class="section-link" href="/preferences/streak">我的续火花</a></div>{% endif %}
         {% if is_admin %}
         <div class="v3-side-group">管理</div>
         <a class="v3-side-link {{ 'active' if nav == 'send_console' }}" href="/ops/send-console">{{ icon_svg('list-checks') }}<span>发送明细</span>{% if nav_attention %}<em class="v3-badge-warn">{{ nav_attention }}</em>{% endif %}</a>

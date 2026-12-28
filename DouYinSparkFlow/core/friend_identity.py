@@ -503,6 +503,7 @@ class UserDetailCollector:
         finally:
             if not body.done():
                 body.cancel()
+            self._tasks.discard(asyncio.current_task())
 
     def ingest(self, payload):
         entries, error = parse_user_detail_payload(payload)

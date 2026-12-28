@@ -4991,8 +4991,13 @@ def _mark_browser_target_in_flight(
     bulk = None if unified else _manual_bulk_mode()
 
     def permission(account):
-        risk_paused = streak_state.platform_risk_active(account, now) or streak_state.refusal_8101_active(account, now)
-        if risk_paused and not streak_state.manual_risk_retry_active():
+        platform_risk_paused = streak_state.platform_risk_active(account, now)
+        refusal_8101_paused = streak_state.refusal_8101_active(account, now)
+        fallback_retry = refusal_8101_paused and _automatic_refusal_retry_eligible(
+            account, target_name, now, schedule_timezone=schedule_timezone,
+        )
+        if (platform_risk_paused or (refusal_8101_paused and not fallback_retry)) \
+                and not streak_state.manual_risk_retry_active():
             return False, False
         # A QR/manual re-login supersedes an already-running browser session.
         # Explicit retries do not authorize an old session to use the new row.

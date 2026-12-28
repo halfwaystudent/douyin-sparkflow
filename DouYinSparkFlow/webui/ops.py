@@ -13,7 +13,7 @@ from copy import deepcopy
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from filelock import FileLock, Timeout as FileLockTimeout
 
@@ -590,6 +590,36 @@ def _format_window_schedule(window_config):
     )
 
 
+def _unified_panel_window():
+    """Return the first effective unified window for the panel schedule view."""
+    if os.getenv("SPARKFLOW_UNIFIED_SCHEDULE") != "1":
+        return None
+    try:
+        from core import personal_streak
+
+        config = get_config(force_reload=True)
+        row = next(personal_streak.unified_accounts(config, get_userData(force_reload=True)), None)
+        if row is None:
+            return None
+        effective, _account, (start_text, end_text, _zone_name) = row
+        start_hour, start_minute = (int(part) for part in str(start_text).split(":", 1))
+        end_hour, end_minute = (int(part) for part in str(end_text).split(":", 1))
+        # The legacy panel schedule parser only accepts whole-hour boundaries.
+        # Keep its fallback for personal plans that use minute precision.
+        if start_minute or end_minute:
+            return None
+        window = dict(effective.get("dailySendWindow") or {})
+        return {
+            "enabled": True,
+            "startHour": start_hour,
+            "endHour": end_hour,
+            "scheduleIntervalMinutes": max(1, int(window.get("scheduleIntervalMinutes") or 20)),
+        }
+    except (AttributeError, TypeError, ValueError, ZoneInfoNotFoundError):
+        logger.debug("Unable to derive unified panel schedule", exc_info=True)
+        return None
+
+
 def schedule_window_state(now=None, *, allow_host_commands=True):
     """Report whether right now sits inside today's configured send window.
 
@@ -1019,6 +1049,9 @@ def _remove_fixed_schedule_patrol(all_lines):
 def current_daily_schedule(*, allow_host_commands=True):
     config = get_config(force_reload=True)
     window = dict(config.get("dailySendWindow") or {})
+    unified_window = _unified_panel_window()
+    if unified_window:
+        return _format_window_schedule(unified_window)
     if window.get("enabled"):
         try:
             return _format_window_schedule(window)
@@ -1209,7 +1242,7 @@ def preview_daily_schedule(time_string):
 
 def get_schedule_snapshot(now=None, *, allow_host_commands=True):
     now = now or datetime.now(_schedule_timezone())
-    window = _normalize_send_window()
+    window = _unified_panel_window() or _normalize_send_window()
     label = current_daily_schedule(allow_host_commands=allow_host_commands)
     if window.get("enabled"):
         next_trigger = _next_window_trigger(now, window)
@@ -1258,7 +1291,7 @@ def _parse_sent_at(raw_value, local_tz):
 
 
 def _account_identity(user):
-    return str(user.get("unique_id") or user.get("username") or "unknown").strip()
+    return str(user.get("account_ref") or user.get("unique_id") or user.get("username") or "unknown").strip()
 
 
 def _coerce_attempt_count(entry):
@@ -1494,6 +1527,20 @@ def _account_blocked_target_status(account, item, account_failure, now, recovery
 
 
 def _scheduled_send_time(user, target_name, send_window, now):
+    unified_window = send_window.get("unified_window")
+    if unified_window:
+        from core import unified_schedule
+        start_text, end_text, zone_name = unified_window
+        zone = ZoneInfo(str(zone_name))
+        start_hour, start_minute = (int(part) for part in str(start_text).split(":", 1))
+        end_hour, end_minute = (int(part) for part in str(end_text).split(":", 1))
+        start = f"{start_hour:02d}:{start_minute:02d}"
+        end = f"{end_hour:02d}:{end_minute:02d}"
+        interval = int(send_window.get("scheduleIntervalMinutes") or 20)
+        return unified_schedule.policy.slot_at(
+            now.date(), zone, start, end, _account_identity(user),
+            unified_schedule.target_key(user, target_name), interval_minutes=interval,
+        )
     window_minutes = max(1, (send_window["endHour"] - send_window["startHour"]) * 60)
     start_of_window = now.replace(
         hour=send_window["startHour"],
@@ -1912,7 +1959,8 @@ def _build_target_status(account, target_name, now, send_window):
         return _finalize_target_status(item, now)
 
     scheduled_at = None
-    if send_window.get("enabled"):
+    window_enabled = send_window.get("enabled", bool(send_window.get("unified_window")))
+    if window_enabled:
         scheduled_at = _scheduled_send_time(account, target_name, send_window, now)
         if scheduled_at > now:
             item.update(
