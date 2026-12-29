@@ -8,12 +8,16 @@ import pytest
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from playwright.sync_api import expect, sync_playwright
 
+from webui.text_clean import clean_display_name
+
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "webui" / "static"
 ORIGIN = "http://sparkflow.test"
 TEMPLATES = Environment(
     loader=FileSystemLoader(ROOT / "webui" / "templates"), autoescape=select_autoescape()
 )
+# Mirror the filter registered by webui.app so templates render as in production.
+TEMPLATES.filters["display_name"] = clean_display_name
 ACCOUNTS = [
     dict(account_ref="ref-one", label="测试账号" + "long-name-" * 16, source="account", enabled=True, has_targets=True),
     dict(account_ref="ref-two", label="另一个账号", source="inherited", enabled=False, has_targets=False),
