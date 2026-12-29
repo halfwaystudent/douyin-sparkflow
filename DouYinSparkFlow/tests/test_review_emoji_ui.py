@@ -18,7 +18,7 @@ def test_presets_append_dedicated_lines_and_mark_the_editor_dirty_on_mobile(page
     page.set_viewport_size({"width": 320, "height": 844})
     page.goto(URL)
     page.get_by_label("添加候选类型").select_option("interactive")
-    page.locator("[data-template-bulk] summary").click()
+    expect(page.locator("[data-template-bulk]")).to_have_attribute("open", "")
     group = page.get_by_role("group", name="添加独立互动表情")
     text = page.get_by_label("自定义发送文本或互动表情")
     state = page.locator("[data-editor-state]")
@@ -62,6 +62,21 @@ def test_presets_append_dedicated_lines_and_mark_the_editor_dirty_on_mobile(page
     assert submissions == []
 
 
+def test_custom_editor_starts_open_and_collapses_on_the_first_click(page):
+    page, _ = page
+    page.goto(URL)
+    summary = page.locator("[data-template-bulk] summary")
+    text = page.get_by_label("自定义发送文本或互动表情")
+    expect(text).to_be_visible()
+    summary.click()
+    expect(text).to_be_hidden()
+    # Let the queued toggle event run: it must not reopen the editor.
+    page.evaluate("() => new Promise(done => requestAnimationFrame(() => setTimeout(done, 50)))")
+    expect(text).to_be_hidden()
+    summary.click()
+    expect(text).to_be_visible()
+
+
 @pytest.mark.parametrize(
     ("draft", "expected"),
     [("", TOKENS[1]), ("\n".join(f"文本 {i}" for i in range(20)), None), ("x" * 10018, None)],
@@ -72,7 +87,7 @@ def test_append_from_empty_or_keep_draft_at_limit(page, draft, expected):
     page.goto(URL)
     text = page.get_by_label("自定义发送文本或互动表情")
     page.get_by_label("添加候选类型").select_option("interactive")
-    page.locator("[data-template-bulk] summary").click()
+    expect(page.locator("[data-template-bulk]")).to_have_attribute("open", "")
     text.fill(draft)
     page.get_by_role("button", name="比心", exact=True).click()
     expect(text).to_have_value(draft if expected is None else expected)

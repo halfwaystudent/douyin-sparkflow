@@ -1,8 +1,10 @@
 import json
 import subprocess
 import unittest
+from unittest.mock import patch
 
 from core import friend_identity, streak_state
+from webui import app as app_module, ops, v3view
 from webui.lite import binding_stamp
 from webui.picker_data import picker_cache
 
@@ -72,6 +74,26 @@ class Issue72SpecialNamesTests(unittest.TestCase):
         self.assertIn("正常", out["friends"])
         labels = {it["key"]: it["label"] for it in out["friendItems"]}
         self.assertIn("2345", labels[t])
+
+    def test_home_cleans_visible_names_but_submits_the_raw_target(self):
+        raw = "阿柚\ue001"
+        accounts = [{"account_ref": "r1", "unique_id": "123", "username": "主号", "targets": [raw]}]
+        with patch.object(ops, "get_userData", return_value=accounts), \
+                patch.object(ops, "get_schedule_snapshot", return_value={}), \
+                patch.object(ops, "task_run_lock_status", return_value={"running": False}):
+            snapshot = ops.get_send_console_snapshot()
+            view = v3view.dashboard_view(accounts, snapshot, {}, False)
+        view["groups"][0]["targetRows"][0]["canRetry"] = True
+        html = app_module.templates.env.get_template("dashboard.html").render(
+            today_view=view, accounts=accounts, ops={"send_console": snapshot, "task_lock": {}},
+            principal={"username": "demo", "role": "admin"}, is_admin=True, csrf_token="fixture",
+        )
+        self.assertIn("<h3>阿柚</h3>", html)
+        self.assertIn("<b>阿柚</b>", html)
+        self.assertIn('aria-label="查看 阿柚 的发送状态"', html)
+        # Sending still matches on the stored nickname, never the cleaned label.
+        self.assertIn(f'name="target" value="{raw}"', html)
+        self.assertEqual(html.count(raw), html.count(f'name="target" value="{raw}"'))
 
     def test_guard_js_function_strings_parse_cleanly(self):
         from core import friend_chat_guard as g
