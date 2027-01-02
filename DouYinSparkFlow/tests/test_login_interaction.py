@@ -57,6 +57,34 @@ class InteractionBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.click(50, 105)
         self.assertEqual("1", await self.page.locator("body").get_attribute("data-done"))
 
+    async def test_screen_uses_painted_frame_without_waiting_on_page_script(self):
+        with patch.object(self.page, "evaluate", side_effect=AssertionError("renderer busy")), \
+                patch.object(self.page, "screenshot", side_effect=AssertionError("screenshot stalled")):
+            frame = await self.interaction.screenshot(TOKEN, self.page)
+        self.assertTrue(frame.startswith(b"\xff\xd8"))
+
+    async def test_screen_is_available_while_web_font_is_stalled(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def stall(route):
+            started.set()
+            await release.wait()
+            await route.abort()
+
+        await self.page.route("**/slow.woff2", stall)
+        try:
+            await self.page.set_content("""
+                <style>@font-face{font-family:slow;src:url('/slow.woff2')}
+                body{font-family:slow}</style>login
+            """, wait_until="domcontentloaded")
+            await asyncio.wait_for(started.wait(), 2)
+            frame = await asyncio.wait_for(self.interaction.screenshot(TOKEN, self.page), 2)
+            self.assertTrue(frame.startswith(b"\xff\xd8"))
+        finally:
+            release.set()
+            await self.page.evaluate("document.fonts.ready")
+
     async def test_browser_shortcuts_and_invalid_coordinates_are_rejected(self):
         for action in ({"type": "key", "key": "Control+L"}, {"type": "key", "key": "F12"},
                        {"type": "pointer", "phase": "down", "x": float("nan"), "y": 10},
@@ -75,10 +103,10 @@ class InteractionBrowserTests(unittest.IsolatedAsyncioTestCase):
             await self.interaction.screenshot("ticket-" + "b" * 32, self.page)
 
     async def test_handoff_during_screenshot_discards_the_frame(self):
-        async def screenshot(**kwargs):
+        async def screenshot(page):
             self.interaction.clear()
             return b"\xff\xd8private-frame"
-        with patch.object(self.page, "screenshot", side_effect=screenshot):
+        with patch.object(self.interaction, "_capture_viewport", side_effect=screenshot):
             with self.assertRaises(InteractionError):
                 await self.interaction.screenshot(TOKEN, self.page)
 
@@ -139,3 +167,12 @@ class InteractionAccessTests(unittest.TestCase):
             response = self.screen()
         self.assertEqual(423, response.status_code)
         self.assertNotIn(b"private", response.content)
+
+    def test_release_during_status_read_discards_identity(self):
+        def upstream(*args, **kwargs):
+            login_lock.release(force=True)
+            return {"logged_in": True, "username": "private-marker"}
+        with patch.object(app_module, "call_login_desktop", side_effect=upstream):
+            response = self.alice.get("/login-desktop/status")
+        self.assertEqual(423, response.status_code)
+        self.assertNotIn(b"private-marker", response.content)

@@ -85,6 +85,68 @@ class LoginIdentityPending(RuntimeError):
     """No complete account identity is currently readable from the page."""
 
 
+class LoginVerificationRequired(LoginIdentityPending):
+    """A challenge blocks even a manual account review."""
+
+
+async def creator_home_status(page):
+    """Read one consistent, display-only snapshot. Never use it to bind an account."""
+    snapshot = await page.evaluate(r"""paths => {
+        if (location.origin !== 'https://creator.douyin.com' ||
+            !/^\/creator-micro\/home\/?$/.test(location.pathname) || !document.body) return {};
+        const visible = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible';
+        };
+        const find = (selector, root = document) => [...root.querySelectorAll(selector)].filter(visible);
+        const text = el => visible(el) ? el.innerText.trim() : '';
+        const login = /^(扫码登录|密码登录|验证码登录|手机号登录)$/;
+        if (find('button, [role=tab], [role=button], a, span, h1, h2, div').some(el =>
+            !el.childElementCount && login.test(el.textContent.trim()))) return {login: true};
+        if (find('iframe, input[type=password], input[type=tel], input[autocomplete=one-time-code], ' +
+                 '[class*="captcha" i], [class*="verify" i]').length) return {blocked: true};
+        const dialogs = find('[role=dialog], [role=alertdialog], [aria-modal=true]');
+        if (dialogs.some(el => /登录|验证|扫码|人机|访问异常|账号异常|风险|实名认证|绑定手机/.test(text(el)) ||
+            !/跳过|知道了/.test(text(el)) || !/欢迎|首页|下一步|引导/.test(text(el)))) return {blocked: true};
+
+        const node = path => document.evaluate(path, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+        const card = node(paths.card);
+        if (visible(card) && text(node(paths.unique_id))) {
+            return {id: text(node(paths.unique_id)), name: text(node(paths.name)), card: text(card)};
+        }
+        const avatar = find('[class*="header" i] [class*="avatar" i], header [class*="avatar" i]')
+            .some(el => getComputedStyle(el).backgroundImage.startsWith('url(') ||
+                (el.matches('img') && el.naturalWidth > 0));
+        const nav = find('nav, [class*="nav" i]').some(el =>
+            ['首页', '内容管理', '数据中心'].every(word => text(el).includes(word)));
+        if (!avatar || !nav) return {};
+        // Never take a name and a handle from separate cards, posts or comments.
+        const regions = find('main.creator-home-redesign [class*="header-"], ' +
+                             '[class*="user-info" i], [class*="account-info" i], [class*="profile-info" i]')
+            .filter(el => !el.closest('article, [role=feed]') && /抖音号[：:]/.test(text(el)));
+        if (regions.length === 1) {
+            const names = find('[class*="nickname" i], [class*="user-name" i], ' +
+                               '[class*="left-"] [class^="name-"]', regions[0]);
+            const labels = find(':scope > [class*="unique_id-"]', regions[0]);
+            const ids = (labels.length ? labels.map(text).join('\n') : text(regions[0]))
+                .match(/抖音号[：:]\s*[A-Za-z0-9._-]+/g) || [];
+            if (names.length === 1 && text(names[0]) && ids.length === 1)
+                return {name: text(names[0]), id: ids[0].split(/[：:]/)[1].trim()};
+        }
+        return {review: true};
+    }""", {k: v.removeprefix("xpath=") for k, v in dict(card=READY_SELECTOR, **XPATHS).items()})
+    if snapshot.get("login"):
+        raise LoginRequired(LOGIN_REQUIRED_MESSAGE)
+    if snapshot.get("blocked"):
+        raise LoginVerificationRequired()
+    name = snapshot.get("name") or identity_from_card_text(snapshot.get("card"))[0]
+    unique_id = normalize_unique_id(snapshot.get("id"))
+    if unique_id and name:
+        return unique_id, name, False
+    return "", "", bool(snapshot.get("review"))
+
+
 def identity_from_card_text(text):
     """Split the creator identity card's text into (nickname, 抖音号).
 

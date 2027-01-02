@@ -64,7 +64,41 @@ class WorkspaceQrBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.page.clock.run_for(31000)
         self.assertEqual(1, len(await self.fixture.calls('/login-desktop/qr')))
         self.assertIsNone(await self.image.get_attribute('src'))
-        self.assertIn('已登录', await self.page.locator('[data-qr-status]').inner_text())
+        self.assertIn('正在识别', await self.page.locator('[data-qr-status]').inner_text())
         self.assertTrue(await self.page.locator('[data-v4-refresh]').is_disabled())
         await self.activate(fixtures.OTHER_TICKET)
         self.assertEqual(2, len(await self.fixture.calls('/login-desktop/qr')))
+
+    async def test_qr_redirect_prompts_status_check_but_cannot_grant_save(self):
+        await self.page.evaluate("""() => {
+          serverWorkspace = activeWorkspace;
+          window.readyForReview = false;
+          const prior = reply;
+          window.reply = url => {
+            if (url === '/login-desktop/qr')
+              return jsonResponse({state:'qr_logged_in', logged_in:true}, {status:202});
+            if (url === '/login-desktop/status')
+              return jsonResponse({workspace:serverWorkspace, logged_in:false,
+                login_state:'unknown', review_ready:readyForReview});
+            return prior(url);
+          };
+        }""")
+        await self.page.add_script_tag(path=str(fixtures.STATIC / 'login-workspace.js'))
+        await self.page.clock.run_for(1000)
+        save = self.page.locator('.login-desktop-save')
+        self.assertTrue(await save.is_hidden())
+        self.assertIn('正在识别', await self.page.locator('[data-qr-status]').inner_text())
+        await self.page.evaluate("readyForReview = true")
+        await self.page.clock.run_for(4500)
+        self.assertTrue(await save.is_visible())
+        self.assertIn('核对', await self.page.locator('[data-qr-status]').inner_text())
+        await self.page.evaluate("""() => {
+          const prior = reply;
+          window.reply = url => url === '/login-desktop/status'
+            ? jsonResponse({workspace:serverWorkspace, logged_in:false,
+                login_state:'unknown', verification_required:true}) : prior(url);
+        }""")
+        await self.page.clock.run_for(4500)
+        self.assertTrue(await save.is_hidden())
+        self.assertIn('验证', await self.page.locator('[data-qr-status]').inner_text())
+        self.assertEqual([], await self.fixture.calls('/login-desktop/save'))

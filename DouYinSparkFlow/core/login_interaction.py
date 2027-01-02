@@ -1,6 +1,7 @@
 """Lease-bound interaction with the login page, without desktop or shell access."""
 
 import asyncio
+import base64
 import hmac
 import math
 import re
@@ -177,9 +178,21 @@ class LoginInteraction:
         if not allowed_login_url(page.url):
             raise InteractionError("当前页面不在允许的登录范围内，请重新打开登录工作区", 409)
 
+    async def _capture_viewport(self, page):
+        # A busy renderer can stall even a fonts.status read. Capture Chromium's
+        # painted viewport without running page scripts or waiting for web fonts.
+        session = await page.context.new_cdp_session(page)
+        try:
+            frame = await session.send("Page.captureScreenshot", {
+                "format": "jpeg", "quality": 70, "captureBeyondViewport": False,
+            })
+            return base64.b64decode(frame["data"])
+        finally:
+            await session.detach()
+
     async def screenshot(self, token, page):
         self.check(token, page)
-        data = await asyncio.wait_for(page.screenshot(type="jpeg", quality=70, timeout=5000), 6)
+        data = await asyncio.wait_for(self._capture_viewport(page), 6)
         self.check(token, page)
         if len(data) > 3 * 1024 * 1024:
             raise InteractionError("登录窗口画面过大，请稍后重试", 503)

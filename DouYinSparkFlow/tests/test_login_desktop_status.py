@@ -10,6 +10,121 @@ from core import login
 
 
 class DesktopStatusTests(unittest.IsolatedAsyncioTestCase):
+    HOME = """
+        <header class="header"><img class="avatar" width="32" height="32"
+          src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="></header>
+        <nav class="navigation">首页 内容管理 数据中心</nav>
+        <aside>风险提示 绑定手机 实名认证 退出登录</aside>
+        <div role="dialog">欢迎使用新版首页 <button>下一步</button><button>跳过</button></div>
+    """
+
+    async def home(self, extra=""):
+        await self.page.evaluate("history.replaceState(null, '', '/creator-micro/home')")
+        await self.page.set_content(self.HOME + extra)
+
+    async def test_tour_and_security_navigation_allow_review_only(self):
+        await self.home('<article>访客 抖音号：other123</article>')
+        result = await self.manager.status()
+        self.assertEqual('unknown', result['login_state'])
+        self.assertTrue(result.get('review_ready'))
+        self.assertFalse(result['logged_in'] or result['unique_id'] or result['username'])
+        await self.page.set_content('<main>首页 内容管理 数据中心</main>')
+        self.assertFalse((await self.manager.status()).get('review_ready'))
+
+    async def test_visible_account_region_and_later_challenge(self):
+        await self.home('<div class="user-info"><span class="nickname">测试号</span>'
+                        '<span>抖音号：demo123</span></div>')
+        result = await self.manager.status()
+        self.assertTrue(result['logged_in'])
+        self.assertEqual(('测试号', '123'), (result['username'], result['unique_id']))
+        for html in ('<div role="dialog">安全验证</div>', '<input type="password">',
+                     '<button>扫码登录</button>', '<div class="captcha">请完成验证</div>'):
+            with self.subTest(html=html):
+                await self.page.evaluate("html => document.body.insertAdjacentHTML('beforeend',html)", html)
+                state = await self.manager.status()
+                self.assertFalse(state.get('review_ready') or state['logged_in'])
+                self.assertTrue(state.get('verification_required') or state['login_state'] == 'logged_out')
+                await self.page.evaluate("document.body.lastElementChild.remove()")
+
+    async def test_redesigned_home_reads_only_the_owner_header(self):
+        await self.home("""
+            <main class="creator-home-redesign container-example">
+              <div class="header-example">
+                <div class="left-example"><span class="name-example">创作者</span></div>
+                <div class="unique_id-example">抖音号：owner567</div>
+                <div class="signature-example">昵称以外的签名</div>
+              </div>
+              <article>访客 抖音号：other123</article>
+            </main>""")
+        status = await self.manager.status()
+        self.assertEqual(('创作者', '567'), (status['username'], status['unique_id']))
+        await self.page.evaluate("document.querySelector('.name-example').remove()")
+        status = await self.manager.status()
+        self.assertTrue(status.get("review_ready"))
+        self.assertFalse(status['logged_in'] or status['username'])
+
+    async def test_poll_does_not_block_pointer_or_duplicate_inflight_read(self):
+        token = 'fixture-ticket-for-test'
+        await self.manager.interaction.bind(self.context, token)
+        entered, resume = asyncio.Event(), asyncio.Event()
+        reads = []
+
+        async def pending(*args, **kwargs):
+            reads.append(1)
+            entered.set()
+            await resume.wait()
+            raise login.LoginIdentityPending()
+
+        with patch.object(login, '_read_page_identity', pending):
+            first = asyncio.create_task(self.manager.status())
+            await asyncio.wait_for(entered.wait(), 1)
+            second = asyncio.create_task(self.manager.status())
+            try:
+                action = dict(type='pointer', phase='move', x=1, y=1)
+                result = await asyncio.wait_for(self.manager.interact(token, action), 0.8)
+                self.assertTrue(result['ok'])
+            finally:
+                resume.set()
+                results = await asyncio.gather(first, second)
+            self.assertEqual(1, len(reads))
+            self.assertEqual(results[0], results[1])
+
+    async def test_slow_frame_does_not_block_pointer_or_home_status(self):
+        token = 'fixture-ticket-for-test'
+        await self.home()
+        await self.manager.interaction.bind(self.context, token)
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def slow_frame(page):
+            entered.set()
+            await resume.wait()
+            return b'jpeg'
+
+        with patch.object(self.manager.interaction, '_capture_viewport', slow_frame):
+            frame = asyncio.create_task(self.manager.interact(token))
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                action = dict(type='pointer', phase='move', x=1, y=1)
+                result = await asyncio.wait_for(self.manager.interact(token, action), 0.8)
+                self.assertTrue(result['ok'])
+                self.assertTrue((await self.manager.status()).get('review_ready'))
+            finally:
+                resume.set()
+                await frame
+
+    async def test_frame_is_discarded_when_active_page_changes(self):
+        token = 'fixture-ticket-for-test'
+        await self.manager.interaction.bind(self.context, token)
+
+        async def change_page(page):
+            self.manager.page = await self.context.new_page()
+            return b'old-frame'
+
+        with patch.object(self.manager.interaction, '_capture_viewport', change_page):
+            with self.assertRaises(desktop.InteractionError) as error:
+                await self.manager.interact(token)
+            self.assertEqual(423, error.exception.status)
+
     async def asyncSetUp(self):
         self.pw = await async_playwright().start()
         self.addAsyncCleanup(self.pw.stop)
@@ -57,6 +172,15 @@ class DesktopStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.manager.status())['login_state'], 'logged_out')
         async with self.manager._page_operation_lock:
             self.assertEqual((await self.manager.status())['login_state'], 'unknown')
+
+    async def test_same_url_after_ticket_handoff_never_returns_previous_identity(self):
+        await self.manager.interaction.bind(self.context, 'first-workspace-ticket')
+        with patch.object(desktop, 'wait_for_logged_in_identity', return_value=('123', 'previous')):
+            self.assertTrue((await self.manager.status())['logged_in'])
+        await self.manager.interaction.bind(self.context, 'second-workspace-ticket')
+        status = await self.manager.status()
+        self.assertEqual('logged_out', status['login_state'])
+        self.assertFalse(status['username'] or status['unique_id'])
 
     async def test_identity_status_does_not_read_cookies(self):
         await self.page.set_content('<main id="card"><span id="name">测试号</span><span id="uid">抖音号：10001</span></main>')

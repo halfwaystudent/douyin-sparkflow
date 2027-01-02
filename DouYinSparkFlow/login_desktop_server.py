@@ -21,7 +21,10 @@ from core.browser_capacity import (
     guard_browser_profile_mutation, start_leased_browser,
 )
 from core.browser_resources import BrowserResourceUnavailable, ensure_browser_resources
-from core.login import LoginIdentityPending, LoginRequired, collect_login_result, wait_for_logged_in_identity
+from core.login import (
+    LoginIdentityPending, LoginRequired, LoginVerificationRequired, collect_login_result,
+    creator_home_status, wait_for_logged_in_identity,
+)
 from core.streak_state import AUTH_COOKIE_NAMES
 from core.login_interaction import InteractionError, LoginInteraction
 from core.browser_engine import (
@@ -144,35 +147,11 @@ def _is_creator_status_url(url):
         return False
 
 
-async def _creator_home_ready_for_review(page, current_url):
-    """The new homepage can show its welcome tour without the legacy account card.
-
-    This is only a navigation hint. Never use it to authenticate or export an account.
-    """
-    if not _is_creator_status_url(current_url) or urlsplit(current_url).path not in (
-        "/creator-micro/home", "/creator-micro/home/",
-    ):
-        return False
-    try:
-        return await asyncio.wait_for(page.evaluate(r"""() => {
-            if (location.origin !== 'https://creator.douyin.com' ||
-                !/^\/creator-micro\/home\/?$/.test(location.pathname)) return false;
-            const visible = selector => [...document.querySelectorAll(selector)].filter(el => {
-                const rect = el.getBoundingClientRect();
-                return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === 'visible';
-            });
-            if (!document.body || /登录|验证|扫码|人机|访问异常|账号异常|风险|实名认证|绑定手机/.test(document.body.innerText) ||
-                visible('iframe, input, textarea, [contenteditable=true], [class*="captcha" i], [class*="verify" i]').length) return false;
-            const dialogs = visible('[role="dialog"], [role="alertdialog"], [aria-modal="true"]');
-            if (dialogs.length > 1 || dialogs.some(el =>
-                !['欢迎', '首页', '下一步', '跳过'].every(word => el.innerText.includes(word)))) return false;
-            return visible('[class*="header" i] [class*="avatar" i]').some(el =>
-                getComputedStyle(el).backgroundImage.startsWith('url(') || (el.matches('img') && el.naturalWidth > 0)) &&
-                visible('[class*="nav" i]').some(el =>
-                    ['首页', '内容管理', '数据中心'].every(word => el.innerText.includes(word)));
-        }"""), timeout=0.5) is True
-    except Exception:
-        return False
+async def _probe_page_status(page, url):
+    if urlsplit(url).path in ("/creator-micro/home", "/creator-micro/home/"):
+        return await creator_home_status(page)
+    unique_id, username = await wait_for_logged_in_identity(page, timeout_ms=1000)
+    return unique_id, username, False
 
 
 def _log_status_probe_error(error):
@@ -283,6 +262,7 @@ class LoginDesktopManager:
     def __init__(self):
         self._lock = asyncio.Lock()
         self._page_operation_lock = asyncio.Lock()
+        self._frame_lock = asyncio.Lock()
         self.interaction = LoginInteraction()
         self.playwright = None
         self.context = None
@@ -290,6 +270,8 @@ class LoginDesktopManager:
         self._last_activity = time.monotonic()
         self._status_cache = None
         self._status_checked_at = 0.0
+        self._status_cache_key = None
+        self._status_probe = None
         self._idle_monitor_task = None
         self._scheduled_stop_task = None
         self._network_route = None
@@ -389,6 +371,7 @@ class LoginDesktopManager:
             self._release_account_guard()
             self._return_to_staging()
             self._status_cache = None
+            self._status_cache_key = None
             self._status_checked_at = 0.0
 
     def _network_payload(self):
@@ -468,6 +451,7 @@ class LoginDesktopManager:
     def mark_activity(self):
         self._last_activity = time.monotonic()
         self._status_cache = None
+        self._status_cache_key = None
         self._status_checked_at = 0.0
         if self._scheduled_stop_task and not self._scheduled_stop_task.done():
             self._scheduled_stop_task.cancel()
@@ -758,6 +742,7 @@ class LoginDesktopManager:
                     await asyncio.to_thread(_purge_login_data, PROFILE_DIR)
                 self._engine_selection = None
             self._status_cache = None
+            self._status_cache_key = None
             self._status_checked_at = 0.0
 
     @staticmethod
@@ -791,6 +776,26 @@ class LoginDesktopManager:
             "network": self._network_payload(),
         }
 
+    def _status_key(self, page):
+        return (self.context, page, page.url, self.interaction.token)
+
+    def _finish_status_probe(self, task):
+        if self._status_probe is not None and self._status_probe[1] is task:
+            self._status_probe = None
+        if not task.cancelled():
+            # A disconnected HTTP caller may have left no waiter.
+            task.exception()
+
+    async def _shared_status_probe(self, key):
+        if self._status_probe is None or self._status_probe[0] != key or self._status_probe[1].done():
+            _, page, url, _ = key
+            task = asyncio.create_task(asyncio.wait_for(
+                _probe_page_status(page, url), timeout=STATUS_PROBE_SECONDS,
+            ))
+            self._status_probe = (key, task)
+            task.add_done_callback(self._finish_status_probe)
+        return await asyncio.shield(self._status_probe[1])
+
     async def status(self):
         now = time.monotonic()
         if self._active_profile_mode == "account" and (
@@ -802,7 +807,7 @@ class LoginDesktopManager:
                 and not self._page_operation_lock.locked()
                 and ((not cached.get("running") and self.context is None)
                      or (self.context is not None and self.page is not None
-                         and not self.page.is_closed() and cached.get("current_url") == self.page.url))):
+                         and not self.page.is_closed() and self._status_cache_key == self._status_key(self.page)))):
             return dict(cached)
 
         logged_in = False
@@ -874,32 +879,31 @@ class LoginDesktopManager:
             return dict(payload)
 
         review_ready = False
+        verification_required = False
+        key = None
         # A loading/missing page or a different origin cannot prove logout.
         login_state_known = False
         if page:
             current_url = page.url
-            context = self.context
             if not self._page_operation_lock.locked() and _is_creator_status_url(current_url):
-                async with self._page_operation_lock:
-                    try:
-                        # Status is a display-only read, not an account export.
-                        unique_id, username = await asyncio.wait_for(
-                            wait_for_logged_in_identity(page, timeout_ms=1000),
-                            timeout=STATUS_PROBE_SECONDS,
-                        )
-                        logged_in = login_state_known = True
-                    except LoginRequired:
-                        login_state_known = True
-                    except LoginIdentityPending:
-                        review_ready = await _creator_home_ready_for_review(page, current_url)
-                    except (asyncio.TimeoutError, PlaywrightTimeoutError):
-                        pass
-                    except Exception as exc:
-                        _log_status_probe_error(exc)
-                    if self.context is not context or self.page is not page or page.is_closed() or page.url != current_url:
-                        # Discard a result from a replaced context or navigation.
-                        logged_in = login_state_known = review_ready = False
-                        username = unique_id = ""
+                # Read-only probes must not queue pointer events behind DOM waits.
+                # Only coalesce reads for the same page, navigation and workspace.
+                key = self._status_key(page)
+                try:
+                    unique_id, username, review_ready = await self._shared_status_probe(key)
+                    logged_in = login_state_known = bool(unique_id and username)
+                except LoginRequired:
+                    login_state_known = True
+                except LoginVerificationRequired:
+                    verification_required = True
+                except (LoginIdentityPending, asyncio.TimeoutError, PlaywrightTimeoutError):
+                    pass
+                except Exception as exc:
+                    _log_status_probe_error(exc)
+                if (self.page is not page or page.is_closed() or self._status_key(page) != key
+                        or self._page_operation_lock.locked()):
+                    logged_in = login_state_known = review_ready = verification_required = False
+                    username = unique_id = ""
 
         payload = {
             "running": True,
@@ -917,8 +921,15 @@ class LoginDesktopManager:
         }
         if review_ready:
             payload["review_ready"] = True
-        self._status_cache = payload if login_state_known else None
-        self._status_checked_at = now if login_state_known else 0.0
+        if verification_required:
+            payload["verification_required"] = True
+        # A verification dialog can replace an identity without a URL change.
+        cacheable = key is not None and login_state_known and urlsplit(current_url).path not in (
+            "/creator-micro/home", "/creator-micro/home/",
+        )
+        self._status_cache = payload if cacheable else None
+        self._status_cache_key = key if cacheable else None
+        self._status_checked_at = now if cacheable else 0.0
         return dict(payload)
 
     async def open_login(
@@ -988,8 +999,10 @@ class LoginDesktopManager:
             self._page_operation_lock.release()
 
     async def interact(self, token, action=None):
+        # Serialize captures with each other, without holding up input or status.
+        lock = self._frame_lock if action is None else self._page_operation_lock
         try:
-            await asyncio.wait_for(self._page_operation_lock.acquire(), timeout=1)
+            await asyncio.wait_for(lock.acquire(), timeout=1)
         except asyncio.TimeoutError as exc:
             raise InteractionError("登录页正在处理上一个操作", 503) from exc
         try:
@@ -1001,9 +1014,11 @@ class LoginDesktopManager:
                 state = await asyncio.wait_for(self.interaction.act(token, page, action), timeout=5)
                 return {"ok": True, **(state or {})}
             data = await self.interaction.screenshot(token, page)
+            if self.page is not page or self.context is not page.context:
+                raise InteractionError("登录工作区已变更，请重新检查", 423)
             return {"ok": True, "image": base64.b64encode(data).decode("ascii")}
         finally:
-            self._page_operation_lock.release()
+            lock.release()
 
     async def _login_page_state(self, page, *, probe_timeout_ms=800):
         """Classify the real page state instead of trusting the URL prefix."""

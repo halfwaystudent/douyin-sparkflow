@@ -41,13 +41,15 @@
   let pageActive = true, lifecycleVersion = 0, resumeChecking = false;
   let statusController = null, statusAgain = false, statusFailures = 0;
   let lastHeartbeatAt = 0, browserLoginLabel = "", desktopState = {};
+  let identifyingTicket = "";
   const transientRequests = new Set();
   const canUseWorkspace = () => pageActive && !resumeChecking && !bindingBusy && !bindingNeedsReview && document.visibilityState === "visible";
   const publishWorkspace = () => {
     renderPendingLogin();
     root.dataset.workspaceTicket = workspace.ticket || "";
     root.dataset.workspaceLogin = desktopState.logged_in === true ? "logged_in"
-      : desktopState.login_state === "logged_out" ? "logged_out" : "unknown";
+      : desktopState.verification_required ? "verification"
+      : reviewing ? "review" : desktopState.login_state === "logged_out" ? "logged_out" : "unknown";
     root.dataset.workspaceActive = workspace.state === "active" && workspace.active && canUseWorkspace() ? "1" : "0";
   };
   // Until this time, status checks leave the
@@ -309,13 +311,16 @@
     if (previous.ticket !== workspace.ticket || previous.state !== workspace.state) workspaceVersion += 1;
     const active = workspace.state === "active" && workspace.active && workspace.ticket;
     const queued = workspace.state === "queued";
+    if (!active || identifyingTicket !== workspace.ticket) identifyingTicket = "";
     if (!active || (previous.ticket && previous.ticket !== workspace.ticket)) endReview();
     if (active && desktop && Object.prototype.hasOwnProperty.call(desktop, "logged_in")) {
       desktopState = desktop;
       if (desktop.logged_in === true || (desktop.review_ready === true && desktop.login_state === "unknown")) {
+        identifyingTicket = "";
         reviewing = true;
         browserLoginLabel = desktop.username || desktop.unique_id || "";
-      } else if (desktop.login_state === "logged_out") {
+      } else if (desktop.login_state === "logged_out" || desktop.verification_required) {
+        identifyingTicket = desktop.verification_required ? workspace.ticket : "";
         endReview();
         desktopState = desktop;
       }
@@ -340,6 +345,10 @@
       setStatus(`当前账号为 ${browserLoginLabel}，请核对后手动保存。`, "success");
     } else if (active && reviewing) {
       setStatus("尚未读取到账号信息。可点「打开全屏手动窗口」核对账号，确认无误后返回这里手动保存。", "warning");
+    } else if (active && desktopState.verification_required) {
+      setStatus("请切换到「完整画面」处理验证或弹窗。", "warning");
+    } else if (active && identifyingTicket) {
+      setStatus("正在识别账号，请稍候。");
     } else if (active) {
       setStatus("登录浏览器已启动，请扫码或切换到「完整画面」继续。", "success");
     } else if (workspace.state === "resetting") {
@@ -413,7 +422,7 @@
       const delay = statusAgain || (ownershipOnly && !resumeChecking) ? 100
         : statusFailures ? Math.min(60000, 5000 * 2 ** Math.min(statusFailures - 1, 4))
         : workspace.state === "queued" || workspace.state === "resetting" ? 4000
-        : workspace.state === "active" ? (reviewing && !browserLoginLabel ? 4000 : 20000) : 30000;
+        : workspace.state === "active" ? (identifyingTicket || (reviewing && !browserLoginLabel) ? 4000 : 20000) : 30000;
       statusAgain = false;
       scheduleStatus(delay);
     }
@@ -830,6 +839,12 @@
     startTimers();
     if (saveOperation) showSaveUncertain(saveOperation, "页面已返回，请继续检查上一次保存的结果。");
     checkOwnership();
+  });
+  root.addEventListener("login-qr-redirect", () => {
+    if (!canUseWorkspace() || !workspace.active || !workspace.ticket || reviewing) return;
+    identifyingTicket = workspace.ticket;
+    if (statusPolling) statusAgain = true;
+    else scheduleStatus(100);
   });
   startTimers();
   if (startRequested && browserOpen) openManual();

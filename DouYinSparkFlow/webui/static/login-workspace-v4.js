@@ -26,12 +26,22 @@
 
   const isActive = () => root.dataset.workspaceActive === '1' && Boolean(root.dataset.workspaceTicket);
   const ticket = () => root.dataset.workspaceTicket || '';
+  const loginHint = () => {
+    const state = root.dataset.workspaceLogin;
+    if (state === 'verification') return '请切换到「完整画面」处理验证或弹窗。';
+    return ['logged_in', 'review'].includes(state) ? '请核对账号后手动保存。' : '正在识别账号，请稍候。';
+  };
+  const qrRedirect = () => {
+    loggedIn = true;
+    syncWorkspaceUI();
+    root.dispatchEvent(new Event('login-qr-redirect'));
+  };
 
   const updateHint = () => {
     const hint = page.querySelector('[data-v4-hint]');
     if (!hint) return;
     hint.textContent = !isActive() ? '先启动登录浏览器，即可扫码或手动操作'
-      : mode === 'qr' && loggedIn ? '已登录，请核对账号后手动保存'
+      : mode === 'qr' && loggedIn ? loginHint()
       : mode === 'qr' ? '打开抖音 App「扫一扫」；二维码过期可刷新'
       : '直接点击画面输入框打字，也可拖动完成滑块验证';
   };
@@ -57,7 +67,7 @@
     else if (loggedIn) {
       stopQrLoop();
       clearQrImage();
-      if (qrStatus) qrStatus.textContent = '已登录，请核对账号后手动保存。';
+      if (qrStatus) qrStatus.textContent = loginHint();
     } else if (mode === 'qr' && !qrAbort && !refreshing && !qrObjectUrl && qrTimer === null) scheduleQr(200);
     if (refreshBtn) refreshBtn.disabled = !active || Boolean(refreshing) || (loggedIn && mode === 'qr');
     updateHint();
@@ -126,8 +136,7 @@
         const data = await res.json().catch(() => ({}));
         if (!current()) return;
         if (res.ok && (data.logged_in === true || data.state === 'qr_logged_in' || data.state === 'logged_in')) {
-          loggedIn = true;
-          syncWorkspaceUI();
+          qrRedirect();
           return;
         }
         clearQrImage();
@@ -174,8 +183,7 @@
       if (!response.ok || data.ok === false) throw new Error('Refresh failed');
       const result = data.result || data;
       if (result.logged_in === true || result.state === 'logged_in') {
-        loggedIn = true;
-        syncWorkspaceUI();
+        qrRedirect();
         return;
       }
       if (qrStatus) { qrStatus.hidden = false; qrStatus.textContent = '正在获取新二维码…'; }
@@ -205,8 +213,7 @@
   });
 
   const observer = new MutationObserver((changes) => {
-    if (root.dataset.workspaceLogin === 'logged_in'
-      && (qrAbort || qrObjectUrl)
+    if (['logged_in', 'review', 'verification'].includes(root.dataset.workspaceLogin)
       && changes.some(c => c.attributeName === 'data-workspace-login')) {
       loggedIn = true;
     }
