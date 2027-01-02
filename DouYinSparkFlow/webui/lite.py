@@ -74,7 +74,13 @@ def _message_preview_items(messages):
     return items
 
 
-def records(accounts, snapshot, config, running):
+def single_send_disabled_message(is_admin):
+    if is_admin:
+        return "单独发送需要统一调度。请在 .env 设置 SPARKFLOW_UNIFIED_SCHEDULE=1，并重新创建 Web 和调度器容器。"
+    return "单独发送需要统一调度，请联系管理员开启。"
+
+
+def records(accounts, snapshot, config, running, *, is_admin=False):
     now = datetime.now(timezone.utc)
     unified = personal_streak.unified_schedule_enabled()
     groups = personal_streak.account_groups(config, accounts, manual=True) if unified else []
@@ -106,6 +112,8 @@ def records(accounts, snapshot, config, running):
                 reason = '任务运行中'
             elif not stamp:
                 reason = '需先绑定身份'
+            elif not unified:
+                reason = single_send_disabled_message(is_admin)
             elif paused or row.get('account_paused') or unified_schedule._account_block(account, local.date(), local):
                 reason = '发送已暂停'
             elif ref not in zones:

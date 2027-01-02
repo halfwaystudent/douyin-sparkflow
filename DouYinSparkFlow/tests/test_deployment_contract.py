@@ -1,3 +1,8 @@
+import json
+import os
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -7,6 +12,33 @@ SOURCE_ROOT = REPO_ROOT / "DouYinSparkFlow"
 
 
 class DeploymentContractTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("docker"), "Docker Compose CLI is required")
+    def test_schedule_mode_reaches_all_sender_services(self):
+        # Render only. Never start the scheduler or the one-shot task.
+        flag = "SPARKFLOW_UNIFIED_SCHEDULE"
+        example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+        env = os.environ.copy()
+        for key in list(env):
+            if key.startswith(("COMPOSE_", "SPARKFLOW_")):
+                del env[key]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("docker-compose.yml", "docker-compose.shared.yml"):
+                shutil.copyfile(REPO_ROOT / name, root / name)
+            for shared in (False, True):
+                command = ["docker", "compose", "-p", "schedule-test", "-f", "docker-compose.yml"]
+                if shared:
+                    command.extend(["-f", "docker-compose.shared.yml"])
+                for setting, expected in ((example, "1"), ("", "0"), (flag + "=0", "0"), (flag + "=1", "1")):
+                    with self.subTest(shared=shared, setting="example" if setting == example else setting):
+                        (root / ".env").write_text(setting + "\nSPARKFLOW_ALLOWED_HOSTS=example.invalid\n", encoding="utf-8")
+                        output = subprocess.check_output(
+                            [*command, "config", "--format", "json"], cwd=root, env=env, timeout=15,
+                        )
+                        services = json.loads(output)["services"]
+                        for service in ("web", "scheduler", "task"):
+                            self.assertEqual(expected, services[service]["environment"].get(flag), service)
+
     def test_installer_writes_the_scheduled_log_to_the_mounted_path(self):
         installer = (REPO_ROOT / "deploy" / "install-server.sh").read_text(encoding="utf-8")
         # The web container reads /app/logs/..., so the scheduler must write that
@@ -100,8 +132,6 @@ class DeploymentContractTests(unittest.TestCase):
             )
 
     def test_cron_reader_accepts_windows_utf8_bom(self):
-        import tempfile
-
         from scripts.cron_runner import read_crontab
 
         with tempfile.TemporaryDirectory() as temp_dir:

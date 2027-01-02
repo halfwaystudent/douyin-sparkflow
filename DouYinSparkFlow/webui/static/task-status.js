@@ -41,7 +41,7 @@
         btn.disabled = (n === 0);
         btn.textContent = n && n > 0 ? ('发送待发送（' + n + '）') : '发送待发送';
       }
-      if (note) note.textContent = (n === 0) ? '暂无可自动发送目标 · 可手动单发' : '';
+      if (note) note.textContent = (n === 0) ? '暂无可自动发送目标' : '';
     }
   }
 

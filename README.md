@@ -119,6 +119,8 @@ bash ./deploy/install-local.sh
 # 浏览器打开 http://localhost:8787
 ```
 
+新安装按上述步骤复制的 `.env` 已开启统一调度，支持首页单独发送和今日记录补发。已有部署请先查看[统一调度与单独发送](#统一调度与单独发送)。
+
 **服务端口说明**：
 - `8787`：Web 管理控制台，默认只绑定 `127.0.0.1`，远程访问使用 HTTPS 反向代理或 SSH 隧道
 - `8788`：noVNC 登录桌面，默认只绑定 `127.0.0.1`
@@ -359,6 +361,25 @@ docker compose logs -f
 # 4. 停止服务
 docker compose down
 ```
+
+#### 统一调度与单独发送
+
+首页对单个目标「发送」和「今日发送记录」里的「补发」依赖统一调度。系统按账号的发送计划、时区和当天记录检查目标，避免重复发送。首页批量「发送待发送」有独立的检查流程。
+
+- **新安装**使用 `.env.example` 中的 `SPARKFLOW_UNIFIED_SCHEDULE=1`。Compose 会将它传给 `web`、`scheduler` 和一次性 `task`。
+- **旧部署**未设置该变量或设为 `0` 时保留原调度方式，页面会禁用单独发送。开启会同时改变自动任务的调度方式，请先核对账号的发送窗口和消息模板。
+
+**旧版点击单发返回 HTTP 409，如何排查？** 如果提示「目标绑定或账号状态已变化」，先检查统一调度是否开启。仅缺少开关时无需重新扫码或重新绑定好友。若已开启，请刷新页面并核对当前登录账号、目标绑定和今日记录。
+
+要为旧部署开启单发，先更新仓库的 Compose 配置，在现有 `.env` 中设置 `SPARKFLOW_UNIFIED_SCHEDULE=1`，保留其余设置。等发送任务结束后，在项目根目录执行以下命令。使用共享部署时，沿用原来的 `-f docker-compose.yml -f docker-compose.shared.yml` 参数。
+
+```bash
+docker compose up -d --no-deps --force-recreate web scheduler
+docker compose exec web printenv SPARKFLOW_UNIFIED_SCHEDULE
+docker compose exec scheduler printenv SPARKFLOW_UNIFIED_SCHEDULE
+```
+
+后两条命令都应输出 `1`。仅重启旧容器不会加载变更后的环境变量。一次性 `task` 下次创建时会读取配置，无需为验证开关启动发送任务。
 
 #### 仅部署 Web 服务
 

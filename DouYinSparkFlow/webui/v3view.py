@@ -4,6 +4,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from core import personal_streak, send_pause, streak_state, tasks
+from webui.lite import single_send_disabled_message
 from webui.text_clean import clean_display_name
 
 
@@ -78,7 +79,7 @@ def _full_reason(key, entry, can_retry):
         base = skip or reason_disp or '该目标未执行发送，账号当前处于暂停状态。'
         return f'{cat or "账号暂停"}：{base}' if cat and cat not in base else base
     if key in ('pending', 'unprocessed'):
-        return '尚未提交发送，会由调度窗口自动发送；也可以在下方单独提前发送。'
+        return '尚未提交发送。' + ('可以在下方单独提前发送。' if can_retry else '')
     return '今天还没有这条目标的发送记录。'
 
 
@@ -95,12 +96,8 @@ def _bucket_map(row):
     return mapping
 
 
-def _safe_base_rows(accounts, snapshot, config, running):
+def _safe_base_rows(accounts, snapshot, config, running, unified):
     now = datetime.now(tasks._schedule_timezone(config))
-    try:
-        unified = personal_streak.unified_schedule_enabled()
-    except Exception:
-        unified = True
     groups = []
     if unified:
         try:
@@ -176,16 +173,16 @@ def _safe_base_rows(accounts, snapshot, config, running):
     return output
 
 
-def dashboard_view(accounts, snapshot, config, running):
+def dashboard_view(accounts, snapshot, config, running, *, is_admin=False):
     snapshot = snapshot or {}
     config = config or {}
-    base_rows = _safe_base_rows(accounts or [], snapshot, config, bool(running))
+    unified = personal_streak.unified_schedule_enabled()
+    base_rows = _safe_base_rows(accounts or [], snapshot, config, bool(running), unified)
     snap_rows = {r.get('account_ref'): r for r in (snapshot.get('accounts') or []) if r.get('account_ref')}
     summary = snapshot.get('summary') or {}
-    unified = bool(snapshot.get('unified', True))
     pending_actionable = (
         summary.get('manual_unsent_targets')
-        if summary.get('manual_unsent_targets') is not None and unified
+        if summary.get('manual_unsent_targets') is not None and snapshot.get('unified', True)
         else (summary.get('today_pending_targets') or 0) + (summary.get('today_unprocessed_targets') or 0)
     )
     pending_actionable = pending_actionable or 0
@@ -255,7 +252,7 @@ def dashboard_view(accounts, snapshot, config, running):
             )
             if is_risk_paused and not running and key in ('failed', 'pending', 'unprocessed', 'account_blocked') and it.get('stamp'):
                 can_retry = True
-            if not it.get('stamp'):
+            if not unified or not it.get('stamp'):
                 can_retry = False
             item_key = f'{ref or brow.get("uid") or "a"}-{idx}'
             if not first_key:
@@ -339,6 +336,7 @@ def dashboard_view(accounts, snapshot, config, running):
         enabledCount=enabled_count or len(groups),
         pendingActionable=pending_actionable,
         unified=unified,
+        singleSendNotice='' if unified else single_send_disabled_message(is_admin),
         windowText=f'{start_h}:00 – {end_h}:00',
         intervalText=f'每 {interval_m} 分钟',
         windowEnabled=bool(window.get('enabled', True)),

@@ -102,7 +102,7 @@
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <button type="submit" class="v3-btn-primary" {% if not can_bulk %}disabled{% endif %}>发送待发送{% if tv.pendingActionable %}（{{ tv.pendingActionable }}）{% endif %}</button>
         </form>
-        <span class="v3-next-note" id="v3-bulk-note">{% if ops.task_lock.running %}后台正在发送，完成后会自动提示{% elif not can_bulk and tv.summaryTotal %}暂无可自动发送目标 · 可手动单发{% endif %}</span>
+        <span class="v3-next-note" id="v3-bulk-note">{% if ops.task_lock.running %}后台正在发送，完成后会自动提示{% elif not can_bulk and tv.summaryTotal %}暂无可自动发送目标{% endif %}</span>
       </div>
     </div>
     {% if tv.summaryTotal %}
@@ -133,6 +133,9 @@
     {% endfor %}
   </div>
   <div id="v3-flame-auto-note" role="status" style="margin:0 0 10px;font-size:12.5px;color:var(--v3-label-2);" {% if not tv.flameAutoSync %}hidden{% endif %}>正在后台同步今日火花状态，完成后自动更新本页…</div>
+  {% if tv.singleSendNotice and tv.total %}
+  <p class="page-sub" role="note">{{ tv.singleSendNotice }}</p>
+  {% endif %}
   <div class="v3-today-grid">
     <div class="v3-target-groups">
       {% for g in tv.groups %}

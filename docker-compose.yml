@@ -43,6 +43,7 @@ services:
       - proxy
       - login-desktop
     environment:
+      SPARKFLOW_UNIFIED_SCHEDULE: ${SPARKFLOW_UNIFIED_SCHEDULE:-0}
       SPARKFLOW_BROWSER_CAPACITY: ${SPARKFLOW_BROWSER_CAPACITY:-0}
       SPARKFLOW_BROWSER_CAPACITY_DIR: /opt/douyin-sparkflow/state/browser-profiles/.browser-capacity
       SPARKFLOW_FINGERPRINT_BROWSER_ENABLED: "0"
@@ -144,6 +145,7 @@ services:
     depends_on:
       - proxy
     environment:
+      SPARKFLOW_UNIFIED_SCHEDULE: ${SPARKFLOW_UNIFIED_SCHEDULE:-0}
       SPARKFLOW_BROWSER_CAPACITY: ${SPARKFLOW_BROWSER_CAPACITY:-0}
       SPARKFLOW_BROWSER_CAPACITY_DIR: /opt/douyin-sparkflow/state/browser-profiles/.browser-capacity
       SPARKFLOW_FINGERPRINT_BROWSER_ENABLED: "0"
@@ -169,6 +171,7 @@ services:
     depends_on:
       - proxy
     environment:
+      SPARKFLOW_UNIFIED_SCHEDULE: ${SPARKFLOW_UNIFIED_SCHEDULE:-0}
       SPARKFLOW_BROWSER_CAPACITY: ${SPARKFLOW_BROWSER_CAPACITY:-0}
       SPARKFLOW_BROWSER_CAPACITY_DIR: /opt/douyin-sparkflow/state/browser-profiles/.browser-capacity
       SPARKFLOW_FINGERPRINT_BROWSER_ENABLED: "0"

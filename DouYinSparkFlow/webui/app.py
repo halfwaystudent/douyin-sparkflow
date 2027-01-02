@@ -2234,6 +2234,7 @@ def create_app():
                 send_snapshot,
                 get_config(force_reload=True),
                 task_run_lock_status().get("running", False),
+                is_admin=context["is_admin"],
             )
             try:
                 allowed_refs = set(refs)
@@ -2314,7 +2315,8 @@ def create_app():
                 if len(accounts) != 1:
                     return None
             snapshot = get_send_console_snapshot([x['account_ref'] for x in accounts])
-            return records(accounts, snapshot, get_config(force_reload=True), task_run_lock_status()['running'])
+            return records(accounts, snapshot, get_config(force_reload=True), task_run_lock_status()['running'],
+                           is_admin=current.get("role") == "admin")
 
         rows = await asyncio.to_thread(read)
         live = principal(request)
@@ -4215,8 +4217,15 @@ def create_app():
             require_generation_for_explicit_ref=True,
             generation_present="login_generation" in form or "generation" in request.query_params,
         )
-        _, account, access_error = account_for_request(request, unique_id, **selection)
+
+        def stale_login_response():
+            return respond("warning", "账号登录已变化，本次未发送，请刷新页面。", status_code=409, canRetry=False)
+
+        accounts, account, access_error = account_for_request(request, unique_id, **selection)
         if access_error:
+            if (lite and access_error.status_code == 409
+                    and can_access_account(principal(request), account_by_ref(accounts, selection["account_ref"]))):
+                return stale_login_response()
             if is_ajax:
                 return JSONResponse({"ok": False, "level": "warning", "message": "账号不存在或状态已变化，请刷新页面。"}, status_code=403)
             return access_error
@@ -4259,11 +4268,13 @@ def create_app():
                 with task_run_lock():
                     _, fresh, access_error = account_for_request(request, unique_id, **selection)
                     if access_error:
+                        if lite and access_error.status_code == 409:
+                            return stale_login_response()
                         return respond("warning", "账号状态已变化，本次未发送，请刷新页面。", status_code=409)
                     if (account.get("account_ref") != fresh.get("account_ref")
                             or account_identity.account_login_generation(account)
                             != account_identity.account_login_generation(fresh)):
-                        return respond("warning", "账号登录已变化，本次未发送，请刷新页面。", status_code=409)
+                        return stale_login_response()
                     if get_config(force_reload=True).get("protocolDryRun"):
                         return respond("warning", "试运行期间不能发送。")
                     if any(current and not previous for current, previous in zip(active_pauses(fresh), initial_pauses)):
@@ -4272,13 +4283,21 @@ def create_app():
                     if requires_confirmation(fresh):
                         return confirmation_required_response()
                     from core import personal_streak, tasks
+                    unified = personal_streak.unified_schedule_enabled()
                     if lite:
-                        from webui.lite import binding_stamp
+                        from webui.lite import binding_stamp, single_send_disabled_message
+                        if not unified:
+                            is_admin = (principal(request) or {}).get("role") == "admin"
+                            return respond("warning", single_send_disabled_message(is_admin),
+                                           status_code=409, code="unified_schedule_disabled", canRetry=False)
+                        if target_name not in (fresh.get('targets') or []):
+                            return respond("warning", "目标已移除，本次未发送，请刷新页面。", status_code=409, canRetry=False)
                         stamp = binding_stamp(fresh, target_name)
-                        if (not personal_streak.unified_schedule_enabled() or not stamp or
-                                target_name not in (fresh.get('targets') or []) or stamp != form.get('recipient_stamp')):
-                            return respond("warning", "目标绑定或账号状态已变化，本次未发送，请刷新页面。", status_code=409)
-                    if personal_streak.unified_schedule_enabled():
+                        if not stamp:
+                            return respond("warning", "请先绑定目标身份，再尝试发送。", status_code=409, canRetry=False)
+                        if stamp != form.get('recipient_stamp'):
+                            return respond("warning", "目标绑定已变化，本次未发送，请刷新页面。", status_code=409, canRetry=False)
+                    if unified:
                         local_now = datetime.now(tasks._schedule_timezone(config))
                         groups = personal_streak.account_groups(config, [fresh], manual=True)
                         if groups:
@@ -4286,11 +4305,12 @@ def create_app():
                         bucket = tasks.manual_send_bucket(fresh, target_name, local_now, manual_override=True)
                         if lite:
                             from core import send_pause
-                            if (bucket not in ('failed', 'unsent') or send_pause.should_pause_sending(now=local_now)
-                                    or form.get('send_day') != local_now.date().isoformat()):
-                                return respond("warning", "该目标当前已处理、正在发送或页面已过期，本次未发送。",
-                                               sendLabel="发送中" if bucket is None else "未发送", sendCls="neutral",
-                                               buttonText="发送", canRetry=True)
+                            if form.get('send_day') != local_now.date().isoformat():
+                                return respond("warning", "发送日期已变化，本次未发送，请刷新页面。", canRetry=False)
+                            if send_pause.should_pause_sending(now=local_now):
+                                return respond("warning", "发送已暂停，本次未发送。", canRetry=False)
+                            if bucket not in ('failed', 'unsent'):
+                                return respond("warning", "该目标今日已处理或暂不可发送，请刷新页面核对记录。", canRetry=False)
                         health = streak_state.preflight_account(fresh, local_now)
                         risk_health = health.get('category') in ('platform_risk_8610', 'platform_risk_8101')
                         unhealthy = (not health.get('healthy')) and health.get('category') != 'network_unavailable'
@@ -5383,10 +5403,17 @@ def create_app():
             if lock_error:
                 return lock_error
         await _expire_login_workspace()
+        workspace = _workspace_payload(request)
+        if current.get("role") != "admin" and not workspace["active"]:
+            return JSONResponse({"ok": False, "error": "登录工作区已释放", "workspace": workspace}, status_code=423)
         try:
-            payload = call_login_desktop("/status")
+            # Keep pointer events responsive and discard a read that crossed a handoff.
+            payload = await asyncio.to_thread(call_login_desktop, "/status", timeout=6)
+            latest = _workspace_payload(request)
+            if (workspace["ticket"], workspace["active"]) != (latest["ticket"], latest["active"]):
+                return JSONResponse({"ok": False, "error": "登录工作区已变更", "workspace": latest}, status_code=423)
             payload["public_url"] = controlled_login_desktop_url(request)
-            payload["workspace"] = _workspace_payload(request)
+            payload["workspace"] = latest
             return JSONResponse(payload)
         except RuntimeError as exc:
             return JSONResponse({"ok": False, "error": str(exc), "public_url": controlled_login_desktop_url(request), "workspace": _workspace_payload(request)}, status_code=503)
