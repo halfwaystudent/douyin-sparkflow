@@ -214,6 +214,7 @@
 
   const observer = new MutationObserver((changes) => {
     if (['logged_in', 'review', 'verification'].includes(root.dataset.workspaceLogin)
+      && (qrAbort || qrObjectUrl)
       && changes.some(c => c.attributeName === 'data-workspace-login')) {
       loggedIn = true;
     }
